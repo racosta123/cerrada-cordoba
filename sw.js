@@ -1,5 +1,7 @@
-const CACHE = 'cordoba-v6';
-const ASSETS = ['./','./index.html','./app.js','./config.js','./manifest.json',
+const CACHE = 'cordoba-v7';
+// pdf-cordoba.js: estilo único de los PDF. La Poppins de vendor/ (Poppins-*.ttf, ~470 KB) NO se precachea:
+// solo la baja quien genera un PDF; sin red el PDF sale igual en Helvetica.
+const ASSETS = ['./','./index.html','./app.js','./config.js','./manifest.json','./pdf-cordoba.js',
   './vendor/qrcode.min.js','./vendor/jspdf.umd.min.js','./vendor/jspdf.plugin.autotable.min.js','./vendor/chart.umd.min.js',
   './assets/fondo-cordoba-mobile.webp','./assets/fondo-cordoba-desktop.webp','./assets/logo-cordoba.jpg',
   './icons/icon-192.png','./icons/icon-512.png','./icons/icon-maskable-512.png','./icons/apple-touch-icon.png'];
@@ -21,7 +23,7 @@ self.addEventListener('activate', e => {
 // iconos, manifest) sigue cache-primero como antes: cambia poco y no vale la pena regresar a
 // la red por eso en cada carga.
 function esAppShell(req, url){
-  return req.mode === 'navigate' || url.pathname.endsWith('/app.js') || url.pathname.endsWith('/index.html');
+  return req.mode === 'navigate' || url.pathname.endsWith('/app.js') || url.pathname.endsWith('/index.html') || url.pathname.endsWith('/pdf-cordoba.js');
 }
 
 self.addEventListener('fetch', e => {

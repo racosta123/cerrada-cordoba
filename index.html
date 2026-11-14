@@ -194,7 +194,7 @@
   .empty{text-align:center;color:var(--muted-2);font-size:14px;padding:36px 10px}
 
   /* ---------- FINANZAS ---------- */
-  .fin-cards{display:grid;grid-template-columns:1fr 1fr 1fr;gap:11px;margin-bottom:14px}
+  .fin-cards{display:grid;grid-template-columns:1fr 1fr;gap:11px;margin-bottom:14px}
   .fin-card{position:relative;background:var(--surface);border:1px solid var(--line);border-radius:var(--r-sm);padding:15px 12px 14px;overflow:hidden}
   .fin-bar{position:absolute;left:0;top:0;bottom:0;width:4px}
   .fin-label{font-size:11px;color:var(--muted);letter-spacing:.3px;margin-bottom:7px}
@@ -475,6 +475,8 @@
       <div class="section-title" id="logTitle">Mi historial</div>
       <!-- Solo staff: filtra la bitácora a los registros con "⚠️ Posible residente suspendido" -->
       <button type="button" class="row-act hidden" id="logAlertasBtn">⚠️ Solo alertas</button>
+      <!-- Solo staff: aperturas de un residente en un rango de fechas (lo valida el Worker) -->
+      <button type="button" class="row-act hidden" id="aperRepBtn">📄 Reporte por residente</button>
     </div>
     <div class="list" id="logList"><div class="empty">Sin movimientos</div></div>
   </div>
@@ -483,6 +485,13 @@
   <div id="tab-finanzas" class="tabpane hidden">
     <div class="section-title" id="finMonth">Finanzas</div>
     <div class="fin-cards">
+      <!-- Saldo inicial del mes (cierre del mes anterior) + Cobrado − Gastos = Saldo actual (acumulado, lo calcula el Worker) -->
+      <div class="fin-card">
+        <div class="fin-bar" style="background:var(--muted)"></div>
+        <div class="fin-label">Saldo inicial del mes</div>
+        <div class="fin-val" id="finSaldoIni">—</div>
+        <div class="fin-cmp"><span class="muted">Cierre del mes anterior</span></div>
+      </div>
       <div class="fin-card">
         <div class="fin-bar" style="background:var(--ok)"></div>
         <div class="fin-label">Cobrado</div>
@@ -497,8 +506,8 @@
       </div>
       <div class="fin-card">
         <div class="fin-bar" style="background:var(--gold)"></div>
-        <div class="fin-label">En caja</div>
-        <div class="fin-val" id="finCaja">$0</div>
+        <div class="fin-label">Saldo actual</div>
+        <div class="fin-val" id="finCaja">—</div>
         <div class="fin-cmp" id="cmpCaja"></div>
       </div>
     </div>
@@ -544,7 +553,12 @@
       <button type="button" class="moros-toggle" id="sinPagoToggle"><span class="caret">▸</span> <span id="sinPagoCount">❌ Sin pago</span></button>
       <div class="list hidden" id="sinPagoList"><div class="empty">Sin datos</div></div>
       <!-- Consulta puntual de una casa (detalle del pago); lista activas y suspendidas -->
-      <div class="field" style="margin-top:14px"><label>Consultar casa (detalle)</label><select id="consultaCasaSel"></select></div>
+      <div class="field" style="margin-top:14px"><label>Consultar casa (detalle)</label>
+      <input id="consultaCasaBuscar" type="search" placeholder="Escribe el domicilio…" autocomplete="off">
+      <input type="hidden" id="consultaCasa" value="">
+      <div class="list" id="consultaCasaSug" style="max-height:30vh;overflow:auto;margin-top:6px"></div>
+      <div class="vnote hidden" id="consultaCasaElegido" style="margin:6px 0 0"></div>
+    </div>
       <div id="consultaCasaResult" class="consulta-result hidden"></div>
     </div>
     <div id="finDetalle">
@@ -837,7 +851,12 @@
         <option value="Otro">Otro</option>
       </select>
     </div>
-    <div class="field hidden" id="movCasaField"><label>Domicilio (obligatorio en ingresos)</label><select id="movCasa"></select></div>
+    <div class="field hidden" id="movCasaField"><label>Domicilio (obligatorio en ingresos)</label>
+      <input id="movCasaBuscar" type="search" placeholder="Escribe el domicilio…" autocomplete="off">
+      <input type="hidden" id="movCasa" value="">
+      <div class="list" id="movCasaSug" style="max-height:30vh;overflow:auto;margin-top:6px"></div>
+      <div class="vnote hidden" id="movCasaElegido" style="margin:6px 0 0"></div>
+    </div>
     <div class="field"><label>Monto (MXN)</label><input id="movAmount" type="number" inputmode="decimal" placeholder="0.00"></div>
     <div class="field hidden" id="movMotivoField"><label>Motivo de la corrección (obligatorio — queda en el historial)</label><textarea id="movMotivo" rows="2" maxlength="300" placeholder="Ej. Monto mal capturado, era $300"></textarea></div>
     <button class="btn-primary" id="saveMovBtn">Guardar movimiento</button>
@@ -894,11 +913,36 @@
     <div class="grab"></div>
     <h3>Reporte por casa</h3>
     <div class="field"><label>Casa</label>
-      <select id="casaRepSel"></select>
+      <input id="casaRepBuscar" type="search" placeholder="Escribe el domicilio…" autocomplete="off">
+      <input type="hidden" id="casaRep" value="">
+      <div class="list" id="casaRepSug" style="max-height:30vh;overflow:auto;margin-top:6px"></div>
+      <div class="vnote hidden" id="casaRepElegido" style="margin:6px 0 0"></div>
     </div>
-    <div class="field hidden" id="casaRepCustomField"><label>Casa exacta</label><input id="casaRepCustom" placeholder="Ej. 57"></div>
     <button class="btn-primary" id="casaRepGo">Generar PDF</button>
     <div id="casaRepErr" class="err"></div>
+  </div>
+</div>
+
+<!-- ============ REPORTE DE APERTURAS POR RESIDENTE (solo staff) ============ -->
+<div class="overlay" id="aperRepOverlay">
+  <div class="sheet">
+    <div class="grab"></div>
+    <h3>Aperturas por residente</h3>
+    <div class="field"><label>Residente</label>
+      <input id="aperRepBuscar" type="search" placeholder="Escribe nombre o casa…" autocomplete="off">
+      <div class="list" id="aperRepSug" style="max-height:30vh;overflow:auto;margin-top:6px"></div>
+      <div class="vnote hidden" id="aperRepElegido" style="margin:6px 0 0"></div>
+    </div>
+    <div class="field"><label>Desde</label><input type="date" id="aperRepDesde"></div>
+    <div class="field"><label>Hasta</label><input type="date" id="aperRepHasta"></div>
+    <p class="vnote" style="margin:0 0 10px">Rango máximo de 92 días · hasta 500 registros por consulta.</p>
+    <button class="btn-primary" id="aperRepGo">Consultar</button>
+    <div id="aperRepErr" class="err"></div>
+    <div id="aperRepRes" class="hidden" style="margin-top:12px">
+      <div id="aperRepResumen" class="vnote" style="margin:0 0 8px"></div>
+      <div class="list" id="aperRepList" style="max-height:38vh;overflow:auto"></div>
+      <button class="btn-primary" id="aperRepPdf" style="margin-top:10px">Descargar PDF</button>
+    </div>
   </div>
 </div>
 
@@ -942,6 +986,7 @@
 <script src="vendor/qrcode.min.js"></script>
 <script src="vendor/jspdf.umd.min.js"></script>
 <script src="vendor/jspdf.plugin.autotable.min.js"></script>
+<script src="pdf-cordoba.js"></script>
 <script src="vendor/chart.umd.min.js"></script><script src="config.js"></script>
 <script src="app.js"></script>
 </body>
