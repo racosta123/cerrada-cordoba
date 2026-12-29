@@ -1,0 +1,37 @@
+# Worker de PRUEBA (cordoba-proxy-prueba). NO es producción: producción es wrangler.toml.
+# Desplegar SIEMPRE con:  wrangler deploy --config wrangler.prueba.toml
+name = "cordoba-proxy-prueba"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+preview_urls = false
+workers_dev = true
+
+[vars]
+# CORS: SOLO la página de prueba
+ALLOWED_ORIGIN = "https://cordoba-prueba.pages.dev"
+SHELLY_GATE_ENABLED = "0"
+SHELLY_MIN_SPACING_MS = 1200
+SHELLY_RETRY_DELAY_MS = 1500
+SHELLY_CALL_TIMEOUT_MS = 8000
+SHELLY_MAX_QUEUE_WAIT_MS = 20000
+SHELLY_DEDUPE_WINDOW_MS = 2000
+
+[[durable_objects.bindings]]
+name = "SHELLY_GATE"
+class_name = "ShellyGate"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ShellyGate"]
+
+# Sin crons: en pruebas nada corre solo.
+[triggers]
+crons = []
+
+# Secrets de prueba: FIREBASE_PROJECT  SA_EMAIL  SA_PRIVATE_KEY
+# SIN secrets de Shelly a propósito: aquí las puertas no abren.
+
+[observability]
+enabled = true
+[observability.logs]
+invocation_logs = false

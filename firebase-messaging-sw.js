@@ -2,11 +2,11 @@ importScripts('https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js
 importScripts('https://www.gstatic.com/firebasejs/10.12.2/firebase-messaging-compat.js');
 // Estos valores son públicos (mismos del config.js).
 firebase.initializeApp({
-  apiKey: "AIzaSyBwRW891dYSTQ61Y0Mg21699Vysds6JhyI",
-  authDomain: "cerrada-cordoba.firebaseapp.com",
-  projectId: "cerrada-cordoba",
-  messagingSenderId: "571836457514",
-  appId: "1:571836457514:web:e9aa175e0321fae6359953",
+  apiKey: "AIzaSyCT_4bB6H3_nLftTrNPgZysqAcuNxEqcd0",
+  authDomain: "cordoba-prueba.firebaseapp.com",
+  projectId: "cordoba-prueba",
+  messagingSenderId: "334226821559",
+  appId: "1:334226821559:web:8ed08c60338292802d1832",
 });
 const messaging = firebase.messaging();
 messaging.onBackgroundMessage(p => {

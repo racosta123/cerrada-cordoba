@@ -1025,7 +1025,7 @@ function refrescarGestion(){
 $('#refreshPersonasBtn')?.addEventListener('click', () => refrescarGestion());
 
 /* Compartir app (staff): wa.me sin número para que quien comparte elija el contacto. */
-const APP_URL = 'https://racosta123.github.io/cerrada-cordoba/';
+const APP_URL = 'https://cordoba-prueba.pages.dev/';
 const APP_SHARE_MSG = 'Hola, este es el enlace de la app de Cerrada Córdoba:\n' + APP_URL +
   '\nÁbrelo en Chrome (Android) o Safari (iPhone) y entra con tu mismo correo y contraseña.\nDespués agrégala a tu pantalla de inicio.';
 $('#shareAppWaBtn')?.addEventListener('click', () => {
