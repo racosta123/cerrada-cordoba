@@ -1,4 +1,4 @@
-const CACHE = 'cordoba-v9';
+const CACHE = 'cordoba-v10';
 
 // SHELL: cambia en cada publicación → se baja SIEMPRE del servidor al instalar una versión nueva.
 // cache:'reload' — GitHub Pages manda Cache-Control max-age=600: con addAll a secas el precache

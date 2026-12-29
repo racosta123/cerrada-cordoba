@@ -53,15 +53,12 @@
     background-color:var(--bg);   /* fallback mientras carga / si falla */
   }
   @media (min-width:700px){ #bgLayer{ background-image:url('assets/fondo-cordoba-desktop.webp'); } }
-  /* Capa oscura sobre el fondo. LOGIN: suave (degradado, más oscuro abajo para el card).
-     INTERNAS (body.in-app): ~85% para que el fondo no compita con el contenido. */
+  /* Capa sobre el fondo: la misma en login y dentro de la app (sin salto de brillo al entrar). */
   #bgOverlay{
     position:fixed;inset:0;z-index:-1;
-    /* LOGIN: capa más clara para lucir el letrero; se oscurece hacia abajo bajo el card */
+    /* Suave; se oscurece hacia abajo, bajo el card y la barra */
     background:linear-gradient(180deg, rgba(20,20,26,.05) 0%, rgba(20,20,26,.12) 46%, rgba(20,20,26,.50) 100%);
-    transition:background .35s ease;
   }
-  body.in-app #bgOverlay{ background:rgba(20,20,26,.45); }
 
   /* ---------- LOGIN ---------- */
   .login-wrap{
@@ -298,7 +295,7 @@
   .log-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
   .log-head .section-title{flex:1}
   #logAlertasBtn.sel{background:linear-gradient(rgba(255,107,107,.14),rgba(255,107,107,.14)),var(--surface);border-color:rgba(255,107,107,.5);color:var(--bad)}
-  .row.cancelado{opacity:.62}
+  .row.cancelado .ri,.row.cancelado .a,.row.cancelado .mov-amt{color:var(--muted-2)}
   .row.cancelado .mov-amt{text-decoration:line-through}
   .mov-liga{font-size:11px;color:var(--muted-2);margin-top:2px;line-height:1.4}
   .mov-liga.bad{color:var(--bad)}
@@ -334,8 +331,10 @@
   .vchip.warn{color:var(--warn);border-color:rgba(255,200,31,.4);background:linear-gradient(rgba(255,200,31,.1),rgba(255,200,31,.1)),var(--surface)}
   .vbanner{background:linear-gradient(rgba(255,200,31,.1),rgba(255,200,31,.1)),var(--surface);border:1px solid rgba(255,200,31,.35);border-radius:var(--r-sm);padding:13px 15px;margin:14px 0;font-size:13px;line-height:1.55;color:var(--warn)}
   .vbanner b{color:var(--warn)}
-  /* Sin conexión: las puertas se ven desactivadas (el bloqueo real está en app.js) */
-  html.sin-conexion .door{opacity:.45}
+  /* Puertas bloqueadas (mora o sin conexión): grises y oscuras pero legibles (el bloqueo real está en app.js) */
+  .door.door-disabled,html.sin-conexion .door{opacity:1!important;background:var(--bg)}
+  .door.door-disabled .dn,.door.door-disabled .ds,html.sin-conexion .door .dn,html.sin-conexion .door .ds{color:var(--muted-2)}
+  .door.door-disabled .ic,html.sin-conexion .door .ic{filter:grayscale(1);opacity:.4}
   .vopts{display:flex;flex-direction:column;gap:10px;margin:16px 0}
   .vopt{display:flex;align-items:center;gap:12px;padding:15px 16px;border-radius:var(--r-sm);background:var(--surface);border:1px solid var(--line);width:100%;color:var(--text);text-align:left;transition:border-color .15s,transform .1s}
   .vopt:active{transform:scale(.99)}
@@ -375,6 +374,34 @@
 
   .spinner{width:18px;height:18px;border:2.5px solid rgba(26,19,0,.3);border-top-color:#1a1300;border-radius:50%;animation:spin .7s linear infinite;display:inline-block;vertical-align:-3px}
   @keyframes spin{to{transform:rotate(360deg)}}
+
+  /* ---------- TEXTOS DIRECTO SOBRE LA FOTO ---------- */
+  /* Fondo oscuro ajustado al texto; el relleno lo da el box-shadow, así no se mueve nada. */
+  .brand h1,.brand p,
+  .app .section-title,.app .empty,.app .vnote,.app .grp-label,.app .fam-empty,.app .field label,
+  .app .app-version,.app .vhead .q,.app .vhead .d,.app .vbar .top>span,.app .vback,.app .err,
+  .app .casa-group>.mov-liga,.app .fam-list>.mov-liga,.app .grp-admin>.mov-liga{
+    width:fit-content;max-width:100%;border-radius:8px;
+    background:rgba(20,20,26,.72);box-shadow:0 0 0 4px rgba(20,20,26,.72);
+  }
+  /* El rojo necesita fondo casi sólido para llegar a 4.5:1 */
+  .app .err,.app .casa-group>.mov-liga.bad,.app .fam-list>.mov-liga.bad,.app .grp-admin>.mov-liga.bad{
+    background:rgba(20,20,26,.92);box-shadow:0 0 0 4px rgba(20,20,26,.92);
+  }
+  .app .empty{padding:0;margin:36px auto}
+  #doorsGrid>.empty{padding:0!important;margin:10px auto;justify-self:center}
+  .app .empty span{color:var(--muted)!important}
+  .app .err{margin-left:auto;margin-right:auto}
+  .app .app-version,#appDiag{margin-left:auto!important;margin-right:auto!important}
+  .app .log-head .section-title{flex:0 1 auto;margin-right:auto}
+  .app .vnote:empty,.app .err:empty,.app .app-version:empty{background:none;box-shadow:none}
+  /* Dentro de tarjetas ya hay fondo sólido: se quedan como estaban */
+  .app .fin-therm-box .section-title,.app .fin-therm-box .empty,.app .fin-therm-box .vnote,
+  .app .fin-chart-box .empty,.app .vfrozen .vnote{width:auto;background:none;box-shadow:none}
+  .app .fin-therm-box .empty,.app .fin-chart-box .empty{padding:36px 10px;margin:0}
+  input::placeholder,textarea::placeholder{color:var(--muted-2)}
+  button.row{color:var(--text)}
+  .row.alerta .tag.out{background:var(--surface)}
   @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
 </head>
