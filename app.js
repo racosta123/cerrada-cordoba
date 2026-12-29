@@ -659,6 +659,7 @@ function filaBitacora(a, alerta){
   // Sentido: las visitas guardan tipo 'entrada'/'salida' (el lector peatonal de salida usa la
   // puerta 'peatones'); las aperturas desde la app, la puerta 'salida'.
   const sentido = (a.tipo === 'salida' || a.puerta === 'salida') ? 'out' : 'in';
+  const fallido = a.resultado === 'error';   // los registros viejos no traen resultado
   const metodo = a.metodo || ((a.uid === 'qr' || a.uid === 'pin') ? a.uid : '');
   const esVisita = !!metodo;
   const titulo = esVisita ? (a.visitante || a.nombre || 'Visita') : (a.nombre || 'Usuario');
@@ -683,7 +684,7 @@ function filaBitacora(a, alerta){
     <div class="rt"><div class="a">${esc(titulo)}</div>`
     + `<div class="b">${esc(puertaName(a.puerta))} · ${fmtTime(a.ts)}${metodo ? ' · ' + metodo.toUpperCase() : ''}</div>`
     + `${invito}${nota ? `<div class="mov-liga">${esc(nota)}</div>` : ''}${alertaHtml}</div>
-    <span class="tag ${sentido}">${sentido==='out'?'Salida':'Entrada'}</span>`;
+    <span class="tag ${fallido ? 'out' : sentido}">${fallido ? 'Fallido' : sentido==='out'?'Salida':'Entrada'}</span>`;
   return row;
 }
 
@@ -1229,7 +1230,13 @@ $('#recSimularBtn')?.addEventListener('click', async () => {
     btn.disabled = false; btn.textContent = orig;
   }
 });
-$('#susAplicarBtn')?.addEventListener('click', () => ejecutarSuspensionAutomatica('aplicar'));
+$('#susAplicarBtn')?.addEventListener('click', e => {
+  const btn = e.currentTarget;
+  armarConfirmacion(btn, 'Aplicar de verdad', () => {
+    btn.textContent = 'Aplicar de verdad';   // ejecutarSuspensionAutomatica restaura el texto que encuentre
+    ejecutarSuspensionAutomatica('aplicar');
+  });
+});
 
 /* -------- lista agrupada por casa: jefe + sus familiares anidados; admins aparte -------- */
 function renderPersonas(){
