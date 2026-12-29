@@ -1,4 +1,3 @@
-// Port de La Marquesa (909ee3e) a Córdoba: sin Siri, toda apertura es vía App.
 // Pruebas de (1) saldo ACUMULADO en /finanzas/resumen (saldo inicial del mes = cierre del anterior,
 // guardado en saldos/{YYYY-MM} solo por el Worker e invalidado al cancelar/corregir/reactivar meses
 // cerrados) y (2) /aperturas/reporte (solo staff, rango y registros topados).
@@ -218,7 +217,7 @@ await t('staff (master, admin, jefe-admin) obtiene conteo y detalle del rango, s
     assert.equal(r.body.total, 4); assert.equal(r.body.exitosas, 3); assert.equal(r.body.fallidas, 1);
     assert.equal(r.body.persona.nombre, 'Vecino 1'); assert.equal(r.body.persona.domicilio, 'Casa 1');
     assert.deepEqual(r.body.registros.map(x => x.puerta), ['residentes', 'peatones', 'visitantes', 'residentes']);   // más reciente primero
-    assert.equal(r.body.registros[1].via, 'App');   // Córdoba no tiene Siri: todo es App assert.equal(r.body.registros[2].motivo, 'suspendido');
+    assert.equal(r.body.registros[1].via, 'Siri'); assert.equal(r.body.registros[2].motivo, 'suspendido');
     assert.equal(r.body.truncado, false);
   }
 });

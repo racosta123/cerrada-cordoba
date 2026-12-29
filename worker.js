@@ -27,6 +27,8 @@
 import { triggerShelly, callShellyOnce, shellyCfg, shellySleep } from './shelly-core.js';
 // Módulo "Dispositivos" (cambiar un Shelly desde la app): lógica pura aparte, igual que shelly-core.
 import { PUERTAS_DISP, idShellyValido, parsearDispositivos, mapaParaTrigger, dispositivoEfectivo, consultarShelly, listarDispositivosCuenta, criterioAutoritativo, HISTORIAL_MAX } from './dispositivos-core.js';
+// Abrir con Siri (llaves personales de voz): lógica pura aparte, igual que shelly-core.
+import { VOZ_PUERTA, VOZ_MAX_ACTIVAS, VOZ_MENSAJES, generarLlaveVoz, idLlaveValido, llaveDeEncabezado, hashLlave, limpiarDispositivo, puertaPedidaPermitida, evaluarLimiteLlave, ipBloqueada, registrarFalloIp, atajoUrlValido, paisPermitido, jefeActivo, evaluarRechazoLlave, truncarIpVoz } from './voz-core.js';
 
 // Nombres de puerta válidos. Los IDs reales de cada Shelly YA NO viven en el código (repo
 // público): se leen en tiempo de petición del secret SHELLY_DEVICES vía resolveShellyDevice()
@@ -83,6 +85,14 @@ export default {
       let out;
       switch (url.pathname) {
         case '/abrir':             out = await abrir(req, env); break;
+        case '/abrir-voz':         out = await abrirVoz(req, env); break;   // Siri: llave de voz, responde texto
+        case '/voz/llaves/crear':    out = await crearLlaveVoz(req, env); break;
+        case '/voz/llaves/mias':     out = await misLlavesVoz(req, env); break;
+        case '/voz/llaves/revocar':  out = await revocarLlaveVoz(req, env); break;
+        case '/voz/desactivar':      out = await desactivarSiri(req, env); break;
+        case '/voz/llaves/listar':   out = await listarLlavesVoz(req, env); break;
+        case '/config/voz':          out = await obtenerConfigVoz(req, env); break;
+        case '/config/voz-actualizar': out = await actualizarConfigVoz(req, env); break;
         case '/invitacion/crear':  out = await crearInvitacion(req, env); break;
         case '/validar-qr':        out = await validarQR(req, env); break;  // lo llama el lector físico
         case '/validar-pin':       out = await validarPin(req, env); break; // idem, código de respaldo
@@ -114,6 +124,7 @@ export default {
         case '/personas/reactivar': out = await reactivarPersona(req, env); break;
         case '/personas/borrar':    out = await borrarPersona(req, env); break;
         case '/personas/admin':     out = await adminPersona(req, env); break;
+        case '/personas/casa-prueba': out = await casaPruebaPersona(req, env); break;
         case '/personas/listar':    out = await listarPersonas(req, env); break;
         case '/personas/mis-familiares': out = await misFamiliares(req, env); break;
         case '/personas/familiar-cancelar': out = await cancelarFamiliar(req, env); break;
@@ -166,32 +177,448 @@ async function abrir(req, env) {
 
   const perfil = await getPerfil(env, user.uid);
   if (!perfil) throw httpErr(403, 'Sin perfil');
-  // Un residente suspendido (por mora) no puede abrir, salvo peatonal y salida (nadie debe
-  // quedar atrapado sin poder salir, ni en coche ni a pie); tampoco sus esclavos.
-  if (perfil.suspendido && puerta !== 'peatones' && puerta !== 'salida') throw httpErr(403, 'Residente suspendido por mora');
-  if (perfil.rol === 'esclavo' && perfil.residenteUid) {
-    const padre = await getPerfil(env, perfil.residenteUid);
-    if (padre && padre.suspendido && puerta !== 'peatones' && puerta !== 'salida') throw httpErr(403, 'Residente del hogar suspendido por mora');
-  }
-  // master, admin, residente y esclavo pueden abrir las 4 puertas.
-  await triggerShelly(env, puerta, await mapaDispositivos(env));
-
   const hogar = perfil.rol === 'residente' ? user.uid : (perfil.residenteUid || user.uid);
-  if (perfil.rol === 'residente' && perfil.jefeId && perfil.personaId) {
-    // FAMILIAR: "Familiar de <Jefe> · <Casa> · dado de alta por <quien>" + posible alerta.
-    // Se calcula DESPUÉS del pulso (la puerta ya abrió) y todo sale del servidor.
-    const extra = await datosAperturaFamiliar(env, perfil);
-    await logAperturaFamiliar(env, { uid: user.uid, nombre: perfil.nombre, puerta, hogar, ...extra });
-  } else {
-    await logApertura(env, {
-      uid: user.uid, nombre: perfil.nombre, puerta, hogar, tipo:'app',
-    });
+
+  // Desde aquí TODO intento queda en la bitácora (resultado 'ok' o 'error' + motivo), salga bien
+  // o mal. Un fallo del propio log NUNCA impide abrir ni cambia la respuesta de la puerta.
+  let fallo = null;
+  try {
+    // Mismo criterio que Siri (/abrir-voz): solo abre un usuario con estado 'activo' (sin campo = activo).
+    // 'suspendido' (mora) NO se corta aquí: sigue la regla de abajo (solo peatonal y salida).
+    const estado = perfil.estado || 'activo';
+    if (estado !== 'activo' && estado !== 'suspendido') throw Object.assign(httpErr(403, 'Tu acceso no está activo'), { motivo: 'inactivo' });
+    if (estado === 'suspendido' && puerta !== 'peatones' && puerta !== 'salida') throw Object.assign(httpErr(403, 'Residente suspendido por mora'), { motivo: 'suspendido' });
+    // Un residente suspendido (por mora) no puede abrir, salvo peatonal y salida (nadie debe
+    // quedar atrapado sin poder salir, ni en coche ni a pie); tampoco sus esclavos.
+    if (perfil.suspendido && puerta !== 'peatones' && puerta !== 'salida') throw Object.assign(httpErr(403, 'Residente suspendido por mora'), { motivo: 'suspendido' });
+    if (perfil.rol === 'esclavo' && perfil.residenteUid) {
+      const padre = await getPerfil(env, perfil.residenteUid);
+      if (padre && padre.suspendido && puerta !== 'peatones' && puerta !== 'salida') throw Object.assign(httpErr(403, 'Residente del hogar suspendido por mora'), { motivo: 'hogar_suspendido' });
+    }
+    // master, admin, residente y esclavo pueden abrir las 4 puertas.
+    await triggerShelly(env, puerta, await mapaDispositivos(env));
+  } catch (e) {
+    fallo = e;
   }
+  const resultado = fallo ? 'error' : 'ok';
+  const motivo = fallo ? String(fallo.motivo || (fallo.status ? 'http_' + fallo.status : 'excepcion')).slice(0, 60) : '';
+
+  try {
+    if (perfil.rol === 'residente' && perfil.jefeId && perfil.personaId) {
+      // FAMILIAR: "Familiar de <Jefe> · <Casa> · dado de alta por <quien>" + posible alerta.
+      // Se calcula DESPUÉS del pulso y todo sale del servidor.
+      const extra = await datosAperturaFamiliar(env, perfil);
+      await logAperturaFamiliar(env, { uid: user.uid, nombre: perfil.nombre, puerta, hogar, resultado, motivo, ...extra });
+    } else {
+      await logApertura(env, {
+        uid: user.uid, nombre: perfil.nombre, puerta, hogar, tipo:'app', resultado, motivo,
+      });
+    }
+  } catch (e) {
+    console.error('[bitacora] excepción al registrar la apertura:', e && e.name);
+  }
+  if (fallo) throw fallo;
+
   // Notifica al residente si quien abrió es su esclavo
   if (perfil.rol === 'esclavo' && perfil.residenteUid) {
-    await notificarResidente(env, perfil.residenteUid, `${perfil.nombre} usó ${puerta}`);
+    try { await notificarResidente(env, perfil.residenteUid, `${perfil.nombre} usó ${puerta}`); } catch (e) { /* aviso opcional */ }
   }
   return json({ ok:true });
+}
+
+/* ===========================================================
+   ABRIR CON SIRI — llaves personales de voz (lógica pura en voz-core.js)
+   -----------------------------------------------------------
+   tokensVoz/{sha256(llave)}: uid, personaId, casa, nombre, dispositivo, creadoEn, ultimoUso,
+     revocada (+ contadores del límite). La llave en claro NUNCA se guarda: solo su hash, que es el
+     id del doc (búsqueda directa, sin enumerar). vozCandado/{sha256(IP)}: candado por IP ante
+     llaves inválidas (la IP tampoco se guarda en claro). Ambas colecciones: solo el Worker
+     (firestore.rules las niega al cliente).
+   REGLA: nada de este bloque registra la llave ni el encabezado Authorization (ni completos ni en
+     parte): los console.error llevan solo el nombre de la excepción.
+   =========================================================== */
+const SCOPE_DS = 'https://www.googleapis.com/auth/datastore';
+
+/* Campos extra de la bitácora para una apertura por voz (los pinta la app como "vía Siri"). */
+function camposVia(o) {
+  if (o.via !== 'voz') return {};
+  return {
+    via: { stringValue: 'voz' }, viaEtiqueta: { stringValue: 'vía Siri' },
+    dispositivo: { stringValue: String(o.dispositivo || '').slice(0, 40) },
+    ...(o.casa ? { casa: { stringValue: o.casa } } : {}),
+    // Origen de la petición según Cloudflare (IP truncada y país) y resultado del aviso push al dueño.
+    ...(o.ip ? { ip: { stringValue: String(o.ip).slice(0, 45) } } : {}),
+    ...(o.pais ? { pais: { stringValue: String(o.pais).slice(0, 2) } } : {}),
+    ...(o.avisoPush ? { avisoPush: { stringValue: String(o.avisoPush).slice(0, 40) } } : {}),
+  };
+}
+/* IP (truncada: IPv4 /24, IPv6 /48 — dato personal, la ve el hogar del dueño) y país de la
+   petición. El país lo pone Cloudflare (req.cf); nunca se toma de un encabezado que pueda mandar
+   el cliente. Sin req.cf (fuera de Cloudflare) el país queda vacío = no es MX. */
+function redVoz(req) {
+  return { ip: truncarIpVoz(req.headers.get('CF-Connecting-IP')), pais: String((req.cf && req.cf.country) || '').toUpperCase() };
+}
+/* Rechazo de una llave que EXISTE: responde siempre igual, pero solo los primeros 5 rechazos por
+   llave cada 15 min se cuentan y van a la bitácora (evaluarRechazoLlave); el resto no escribe nada,
+   para que una llave revocada o filtrada no pueda llenar la bitácora ni generar costo. */
+async function rechazoVoz(env, perfil, t, hash, motivo, red, status, msg, ahora) {
+  const r = evaluarRechazoLlave(t, ahora);
+  if (r.registrar) {
+    try {
+      await firestoreUpdate(env, `tokensVoz/${hash}`, {
+        rechazosInicio: tsCampo(r.nuevo.rechazosInicio), rechazosVentana: { integerValue: String(r.nuevo.rechazosVentana) },
+      }, ['rechazosInicio', 'rechazosVentana']);
+    } catch (e) { console.error('[voz] no se pudo contar el rechazo:', e && e.name); }
+    await logVoz(env, perfil, t, 'error', motivo, red);
+  }
+  return textoVoz(status, msg);
+}
+function textoVoz(status, msg) {
+  return new Response(msg, { status, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' } });
+}
+async function idIpVoz(req) {
+  return sha256b64url('voz-ip|' + (req.headers.get('CF-Connecting-IP') || 'desconocida'));
+}
+const tsCampo = v => (v ? { timestampValue: v } : { nullValue: null });
+
+/* Suma un fallo al candado de la IP (transacción: dos fallos simultáneos cuentan los dos). */
+async function falloIpVoz(env, ipId, ahora) {
+  try {
+    await conTx(env, async (at, tx) => {
+      const d = await txGet(env, at, `vozCandado/${ipId}`, tx);
+      const n = registrarFalloIp(d ? readDoc(d.fields) : null, ahora);
+      return { writes: [{ update: { name: docName(env, `vozCandado/${ipId}`), fields: {
+        fallidos: { integerValue: String(n.fallidos) }, ventanaInicio: tsCampo(n.ventanaInicio), bloqueadoHasta: tsCampo(n.bloqueadoHasta),
+      } } }] };
+    });
+  } catch (e) { console.error('[voz] no se pudo registrar el fallo de la IP:', e && e.name); }
+}
+
+/* ¿La cuenta de Firebase Auth sigue viva? 'activa' | 'inactiva' (deshabilitada o borrada).
+   Un error de red NO se toma como inactiva: lanza 503 (no abre, pero tampoco revoca). */
+async function cuentaAuthVoz(env, at, uid) {
+  const r = await fetch(`https://identitytoolkit.googleapis.com/v1/projects/${env.FIREBASE_PROJECT}/accounts:lookup`, {
+    method: 'POST', headers: { Authorization: 'Bearer ' + at, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ localId: [uid] }),
+  });
+  if (!r.ok) {
+    const err = await r.json().catch(() => ({}));
+    if (String(err.error?.message || '').includes('USER_NOT_FOUND')) return 'inactiva';
+    throw httpErr(503, 'Auth no disponible');
+  }
+  const d = await r.json().catch(() => ({}));
+  const u = (d.users || [])[0];
+  return !u || u.disabled === true ? 'inactiva' : 'activa';
+}
+
+/* Reserva ATÓMICA de una apertura: valida el límite (10 s / 30 por hora) y lo descuenta en el
+   mismo commit; dos "Oye Siri" casi simultáneos con la misma llave no abren dos veces. */
+async function reservarAperturaVoz(env, hash, ahora) {
+  return conTx(env, async (at, tx) => {
+    const d = await txGet(env, at, `tokensVoz/${hash}`, tx);
+    const t = d && readDoc(d.fields);
+    if (!t || t.revocada) throw Object.assign(httpErr(401, 'Llave no válida'), { vozMotivo: 'llave_revocada' });
+    const lim = evaluarLimiteLlave(t, ahora);
+    if (!lim.ok) throw Object.assign(httpErr(429, 'Espera'), { vozMotivo: lim.motivo });
+    return { writes: [{
+      update: { name: docName(env, `tokensVoz/${hash}`), fields: {
+        ultimaApertura: tsCampo(lim.nuevo.ultimaApertura), ventanaInicio: tsCampo(lim.nuevo.ventanaInicio),
+        aperturasVentana: { integerValue: String(lim.nuevo.aperturasVentana) }, ultimoUso: tsCampo(lim.nuevo.ultimaApertura),
+      } },
+      updateMask: { fieldPaths: ['ultimaApertura', 'ventanaInicio', 'aperturasVentana', 'ultimoUso'] },
+      currentDocument: { exists: true },
+    }] };
+  });
+}
+
+/* Bitácora de una apertura (o intento) por voz: igual que /abrir — un familiar lleva sus datos del
+   padrón y su alerta, el resto la fila normal — más "por voz (Siri)", casa y dispositivo. */
+async function logVoz(env, perfil, t, resultado, motivo, extra = {}) {
+  const base = { uid: t.uid, puerta: VOZ_PUERTA, hogar: t.uid, resultado, motivo, via: 'voz', dispositivo: t.dispositivo || '',
+    ip: extra.ip || '', pais: extra.pais || '', avisoPush: extra.avisoPush || '' };
+  try {
+    if (perfil && perfil.rol === 'residente' && perfil.jefeId && perfil.personaId) {
+      const extra = await datosAperturaFamiliar(env, perfil);
+      await logAperturaFamiliar(env, { ...base, nombre: perfil.nombre, ...extra });
+    } else {
+      await logApertura(env, { ...base, nombre: (perfil && perfil.nombre) || t.nombre || 'Residente', tipo: 'app', casa: (perfil && perfil.casa) || t.casa || '' });
+    }
+  } catch (e) { console.error('[voz] excepción al registrar en bitácora:', e && e.name); }
+}
+
+/* Aviso push al dueño de la llave en cada apertura por voz. Nunca lanza: devuelve el resultado
+   ('enviado' | 'sin_token' | 'error_http_<n>' | 'excepcion') para dejarlo en la bitácora. La puerta
+   ya abrió; un fallo aquí no la detiene. */
+async function notificarAperturaVoz(env, perfil, t) {
+  if (!perfil || !perfil.fcmToken) return 'sin_token';
+  try {
+    const at = await saToken(env, 'https://www.googleapis.com/auth/firebase.messaging');
+    const r = await fetch(`https://fcm.googleapis.com/v1/projects/${env.FIREBASE_PROJECT}/messages:send`, {
+      method: 'POST', headers: { Authorization: 'Bearer ' + at, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: { token: perfil.fcmToken, notification: {
+        title: '🎙️ Puerta de Residentes abierta por voz',
+        body: `Se abrió con tu llave de Siri «${t.dispositivo || 'tu dispositivo'}». Si no fuiste tú, revócala en la app.`,
+      } } }),
+    });
+    if (!r.ok) { console.error('[voz] el aviso push falló: http', r.status); return 'error_http_' + r.status; }
+    return 'enviado';
+  } catch (e) {
+    console.error('[voz] excepción en el aviso push:', e && e.name);
+    return 'excepcion';
+  }
+}
+
+/* ============ /abrir-voz — Siri (Atajos) abre la puerta de Residentes ============
+   Authorization: Bearer <llave de voz>. Responde TEXTO corto para que Siri lo diga. */
+async function abrirVoz(req, env) {
+  if (req.method !== 'POST') return textoVoz(405, VOZ_MENSAJES.invalida);
+  // 0) Formato: sin llave o con una llave mal formada se rechaza SIN consultar Firestore.
+  const llave = llaveDeEncabezado(req.headers.get('Authorization'));
+  if (!llave) return textoVoz(401, VOZ_MENSAJES.invalida);
+  const ahora = Date.now();
+  const red = redVoz(req);
+  try {
+    const at = await saToken(env, `${SCOPE_DS} https://www.googleapis.com/auth/identitytoolkit`);
+    const ipId = await idIpVoz(req);
+
+    // 1) La llave (por su hash) y el candado de la IP. Una llave que EXISTE no pasa por el candado:
+    //    el candado (5 llaves inexistentes = 15 min) solo frena a quien prueba llaves inventadas y no
+    //    puede dejar sin puerta a un residente que comparte IP (wifi de la casa, red del celular).
+    const hash = await hashLlave(llave);
+    const [tdoc, cand] = await Promise.all([getDoc(env, at, `tokensVoz/${hash}`), getDoc(env, at, `vozCandado/${ipId}`)]);
+    const t = tdoc ? readDoc(tdoc.fields) : null;
+    if (!t || !t.uid) {
+      if (cand && ipBloqueada(readDoc(cand.fields), ahora)) {
+        await registrarIntentoFallido(env, at, req, 'voz_ip_bloqueada');
+        return textoVoz(429, VOZ_MENSAJES.espera);
+      }
+      await falloIpVoz(env, ipId, ahora);
+      await registrarIntentoFallido(env, at, req, 'voz_llave_invalida');   // agregado por día/IP truncada; sin llave ni hash
+      return textoVoz(401, VOZ_MENSAJES.invalida);
+    }
+    // Revocada: se rechaza y queda en bitácora, pero NO suma fallo a la IP (un atajo viejo de un
+    // exfamiliar no debe bloquear a toda la casa). Desde aquí, todo rechazo pasa por el freno por llave.
+    if (t.revocada) return rechazoVoz(env, null, t, hash, 'llave_revocada', red, 401, VOZ_MENSAJES.invalida, ahora);
+
+    // 2) Solo Residentes. El cuerpo es opcional; si pide otra puerta (cuerpo o ?puerta=), se rechaza.
+    let body = null;
+    try { const txt = await req.text(); body = txt.trim() ? JSON.parse(txt) : null; } catch (e) { body = null; }
+    const qp = new URL(req.url).searchParams.get('puerta');
+    if (!puertaPedidaPermitida(body) || (qp !== null && qp !== VOZ_PUERTA)) {
+      return rechazoVoz(env, null, t, hash, 'puerta_no_permitida', red, 403, VOZ_MENSAJES.otraPuerta, ahora);
+    }
+
+    // 3) Solo desde México (país que reporta Cloudflare). Fuera de MX se rechaza y queda en bitácora.
+    if (!paisPermitido(red.pais)) {
+      return rechazoVoz(env, null, t, hash, 'pais_no_permitido', red, 403, VOZ_MENSAJES.fueraDePais, ahora);
+    }
+
+    // 4) La persona sigue existiendo y activa (perfil, padrón y cuenta de Auth). Si no: la llave
+    //    se revoca sola y ya no sirve nunca más.
+    const [udoc, pdoc, cuenta] = await Promise.all([
+      getDoc(env, at, `usuarios/${t.uid}`),
+      t.personaId ? getDoc(env, at, `personas/${t.personaId}`) : Promise.resolve(null),
+      cuentaAuthVoz(env, at, t.uid),
+    ]);
+    const perfil = udoc ? readDoc(udoc.fields) : null;
+    const persona = pdoc ? readDoc(pdoc.fields) : null;
+    if (!perfil || perfil.rol !== 'residente' || (t.personaId && (!persona || persona.estado === 'baja')) || cuenta === 'inactiva') {
+      await firestoreUpdate(env, `tokensVoz/${hash}`, {
+        revocada: { booleanValue: true }, revocadaEn: { timestampValue: new Date(ahora).toISOString() },
+        revocadaPor: { stringValue: 'sistema' }, motivoRevocacion: { stringValue: 'cuenta_inactiva' },
+      }, ['revocada', 'revocadaEn', 'revocadaPor', 'motivoRevocacion']);
+      return rechazoVoz(env, null, t, hash, 'cuenta_inactiva', red, 401, VOZ_MENSAJES.invalida, ahora);
+    }
+
+    // 5) Suspensión (por mora o manual: las dos dejan suspendido/estado en el perfil y el padrón).
+    if (perfil.suspendido === true || (persona && persona.estado === 'suspendido')) {
+      return rechazoVoz(env, perfil, t, hash, 'suspendido', red, 403, VOZ_MENSAJES.suspendido, ahora);
+    }
+
+    // 6) Familiar: su jefe de familia también tiene que existir y estar activo (ni suspendido ni de baja).
+    const jefeId = (persona && persona.jefeId) || perfil.jefeId || '';
+    if (jefeId) {
+      const jdoc = await getDoc(env, at, `personas/${jefeId}`);
+      if (!jefeActivo(jdoc ? readDoc(jdoc.fields) : null)) {
+        return rechazoVoz(env, perfil, t, hash, 'jefe_inactivo', red, 403, VOZ_MENSAJES.suspendido, ahora);
+      }
+    }
+
+    // 7) Límite por llave (10 s / 30 por hora). Los excesos van al registro agregado, no a la bitácora.
+    try { await reservarAperturaVoz(env, hash, ahora); }
+    catch (e) {
+      if (e && e.vozMotivo === 'llave_revocada') return rechazoVoz(env, perfil, t, hash, 'llave_revocada', red, 401, VOZ_MENSAJES.invalida, ahora);
+      if (e && e.vozMotivo) { await registrarIntentoFallido(env, at, req, 'voz_' + e.vozMotivo); return textoVoz(429, VOZ_MENSAJES.espera); }
+      throw e;
+    }
+
+    // 8) Mismo camino que /abrir (portero de fila si está activo), SIEMPRE la puerta de Residentes.
+    //    Si abrió: aviso push al dueño (si falla, la puerta ya abrió y el fallo queda en la bitácora).
+    let fallo = null;
+    try { await triggerShelly(env, VOZ_PUERTA, await mapaDispositivos(env)); } catch (e) { fallo = e; }
+    const motivo = fallo ? String(fallo.motivo || (fallo.status ? 'http_' + fallo.status : 'excepcion')).slice(0, 60) : '';
+    const avisoPush = fallo ? '' : await notificarAperturaVoz(env, perfil, t);
+    await logVoz(env, perfil, t, fallo ? 'error' : 'ok', motivo, { ...red, avisoPush });
+    return fallo ? textoVoz(502, VOZ_MENSAJES.falloPuerta) : textoVoz(200, VOZ_MENSAJES.ok);
+  } catch (e) {
+    console.error('[voz] excepción en /abrir-voz:', e && e.name);
+    return textoVoz(503, VOZ_MENSAJES.noDisponible);
+  }
+}
+
+/* Llaves de un uid (con o sin transacción). Igualdad sobre un solo campo: sin índice compuesto. */
+async function llavesVozDe(env, at, uid, tx) {
+  const r = await fetch(`${fsBase(env)}:runQuery`, {
+    method: 'POST', headers: { Authorization: 'Bearer ' + at, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      structuredQuery: { from: [{ collectionId: 'tokensVoz' }], where: { fieldFilter: { field: { fieldPath: 'uid' }, op: 'EQUAL', value: { stringValue: uid } } } },
+      ...(tx ? { transaction: tx } : {}),
+    }),
+  });
+  if (!r.ok) throw httpErr(500, 'Firestore query falló');
+  return ((await r.json()) || []).filter(x => x.document).map(x => ({ id: x.document.name.split('/').pop(), ...readDoc(x.document.fields) }));
+}
+const vistaLlave = t => ({ id: t.id, dispositivo: t.dispositivo || '', creadoEn: t.creadoEn || null, ultimoUso: t.ultimoUso || null });
+
+/* Escrituras que revocan (en el mismo commit) todas las llaves activas de una lista. */
+function writesRevocarVoz(env, activas, ahoraIso, porUid, motivo) {
+  return activas.map(x => ({
+    update: { name: docName(env, `tokensVoz/${x.id}`), fields: {
+      revocada: { booleanValue: true }, revocadaEn: { timestampValue: ahoraIso },
+      revocadaPor: { stringValue: porUid }, motivoRevocacion: { stringValue: motivo },
+    } },
+    updateMask: { fieldPaths: ['revocada', 'revocadaEn', 'revocadaPor', 'motivoRevocacion'] },
+    currentDocument: { exists: true },
+  }));
+}
+
+/* ============ /voz/llaves/crear — «Activar Siri»: el residente genera SU llave (se devuelve UNA sola vez) ============
+   Una sola llave por residente: activar de nuevo REVOCA la anterior en el mismo commit (la vieja deja
+   de abrir en ese instante). El nombre del dispositivo es opcional ("iPhone" si no viene). */
+async function crearLlaveVoz(req, env) {
+  const user = await requireAuth(req, env);
+  const perfil = await getPerfil(env, user.uid);
+  if (!perfil || perfil.rol !== 'residente') throw httpErr(403, 'Solo los residentes pueden abrir con Siri');
+  if (perfil.suspendido === true || (perfil.estado || 'activo') !== 'activo') throw httpErr(403, 'Tu acceso está suspendido');
+  const { dispositivo } = await req.json().catch(() => ({}));
+  const disp = limpiarDispositivo(dispositivo).length >= 2 ? limpiarDispositivo(dispositivo) : 'iPhone';
+
+  const llave = generarLlaveVoz();
+  const hash = await hashLlave(llave);
+  const creadoEn = new Date().toISOString();
+  const reemplazadas = await conTx(env, async (at, tx) => {
+    const activas = (await llavesVozDe(env, at, user.uid, tx)).filter(x => !x.revocada);
+    return { value: activas.length, writes: [
+      ...writesRevocarVoz(env, activas, creadoEn, user.uid, 'reemplazada'),
+      { update: { name: docName(env, `tokensVoz/${hash}`), fields: {
+          uid: { stringValue: user.uid }, personaId: { stringValue: perfil.personaId || '' },
+          casa: { stringValue: perfil.casa || '' }, nombre: { stringValue: perfil.nombre || '' },
+          dispositivo: { stringValue: disp }, creadoEn: { timestampValue: creadoEn }, ultimoUso: { nullValue: null },
+          revocada: { booleanValue: false }, aperturasVentana: { integerValue: '0' },
+        } },
+        currentDocument: { exists: false } },
+    ] };
+  });
+  const at = await saToken(env, SCOPE_DS);
+  await logBitacora(env, at, { uid: user.uid, nombre: `${perfil.nombre || 'Residente'} activó Siri («${disp}»)${reemplazadas ? '; la llave anterior quedó inválida' : ''}` });
+  // La única respuesta que lleva la llave en claro: que nada en el camino la guarde en caché.
+  return new Response(JSON.stringify({ ok: true, llave, id: hash, dispositivo: disp }),
+    { status: 200, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } });
+}
+
+/* ============ /voz/llaves/mias — las llaves ACTIVAS de quien llama (sin la llave, solo su id) ============ */
+async function misLlavesVoz(req, env) {
+  const user = await requireAuth(req, env);
+  const at = await saToken(env, SCOPE_DS);
+  const llaves = (await llavesVozDe(env, at, user.uid)).filter(x => !x.revocada).map(vistaLlave)
+    .sort((a, b) => String(b.creadoEn).localeCompare(String(a.creadoEn)));
+  return json({ ok: true, llaves, max: VOZ_MAX_ACTIVAS });
+}
+
+/* ============ /voz/desactivar — «Desactivar Siri»: el residente revoca TODAS sus llaves ============
+   Cualquier residente con sesión, también suspendido (para poder cortar un atajo perdido). */
+async function desactivarSiri(req, env) {
+  const user = await requireAuth(req, env);
+  const perfil = await getPerfil(env, user.uid);
+  if (!perfil || perfil.rol !== 'residente') throw httpErr(403, 'Solo los residentes usan Siri');
+  const ahoraIso = new Date().toISOString();
+  const n = await conTx(env, async (at, tx) => {
+    const activas = (await llavesVozDe(env, at, user.uid, tx)).filter(x => !x.revocada);
+    return { value: activas.length, writes: writesRevocarVoz(env, activas, ahoraIso, user.uid, 'desactivada') };
+  });
+  if (n) {
+    const at = await saToken(env, SCOPE_DS);
+    await logBitacora(env, at, { uid: user.uid, nombre: `${perfil.nombre || 'Residente'} desactivó Siri` });
+  }
+  return json({ ok: true, desactivadas: n });
+}
+
+/* ============ /voz/llaves/revocar — el dueño revoca la suya; staff, cualquiera ============ */
+async function revocarLlaveVoz(req, env) {
+  const user = await requireAuth(req, env);
+  const { id } = await req.json().catch(() => ({}));
+  if (!idLlaveValido(id)) throw httpErr(400, 'id inválido');
+  const at = await saToken(env, SCOPE_DS);
+  const [doc, perfil] = await Promise.all([getDoc(env, at, `tokensVoz/${id}`), getPerfil(env, user.uid)]);
+  const t = doc && readDoc(doc.fields);
+  if (!t) throw httpErr(404, 'La llave no existe');
+  const esDueno = t.uid === user.uid;
+  if (!esDueno && !esStaff(perfil)) throw httpErr(403, 'Solo el dueño o la administración revocan una llave');
+  if (t.revocada) return json({ ok: true, id, yaEstaba: true });
+  await firestoreActualizarCampos(env, `tokensVoz/${id}`, {
+    revocada: { booleanValue: true }, revocadaEn: { timestampValue: new Date().toISOString() },
+    revocadaPor: { stringValue: user.uid }, revocadaNombre: { stringValue: (perfil && perfil.nombre) || '' },
+  }, 'Llave');
+  await logBitacora(env, at, { uid: user.uid, nombre: esDueno
+    ? `${perfil?.nombre || 'Residente'} revocó su llave de voz (Siri) «${t.dispositivo || ''}»`
+    : `${perfil?.nombre || 'Administración'} revocó la llave de voz (Siri) de ${t.nombre || 'un residente'}${t.casa ? ' (' + t.casa + ')' : ''} «${t.dispositivo || ''}»` });
+  return json({ ok: true, id });
+}
+
+/* ============ /voz/llaves/listar — SOLO staff: todas las llaves activas, por casa ============ */
+async function listarLlavesVoz(req, env) {
+  const user = await requireAuth(req, env);
+  const perfil = await getPerfil(env, user.uid);
+  if (!esStaff(perfil)) throw httpErr(403, 'Solo staff');
+  const [docs, all] = await Promise.all([firestoreList(env, 'tokensVoz'), personasList(env)]);
+  const byId = {}; all.forEach(p => byId[p.id] = p);
+  const porCasa = new Map();
+  const casasPrueba = new Set();
+  for (const d of docs) {
+    const t = { id: d.name.split('/').pop(), ...readDoc(d.fields) };
+    if (t.revocada) continue;
+    const p = t.personaId ? byId[t.personaId] : null;
+    const casa = (p && domicilioDe(p, byId)) || t.casa || 'Sin casa';
+    if (p && esCasaPrueba(p.jefeId ? byId[p.jefeId] : p)) casasPrueba.add(casa);
+    if (!porCasa.has(casa)) porCasa.set(casa, []);
+    porCasa.get(casa).push({ ...vistaLlave(t), nombre: (p && p.nombre) || t.nombre || '', cuentaInactiva: !p || esBaja(p) });
+  }
+  const casas = [...porCasa].map(([casa, llaves]) => ({ casa, llaves, casaPrueba: casasPrueba.has(casa) }))
+    .sort((a, b) => a.casa.localeCompare(b.casa, 'es', { numeric: true }));
+  return json({ ok: true, casas, total: casas.reduce((n, c) => n + c.llaves.length, 0) });
+}
+
+/* ============ /config/voz — link de iCloud del atajo plantilla (cualquier usuario autenticado lo lee;
+   SOLO el master lo cambia desde Gestión, sin tocar código) ============ */
+async function obtenerConfigVoz(req, env) {
+  await requireAuth(req, env);
+  const at = await saToken(env, SCOPE_DS);
+  const doc = await getDoc(env, at, 'config/voz');
+  return json({ ok: true, atajoUrl: (doc && readDoc(doc.fields)?.atajoUrl) || '' });
+}
+async function actualizarConfigVoz(req, env) {
+  const user = await requireAuth(req, env);
+  const perfil = await getPerfil(env, user.uid);
+  if (!perfil || perfil.rol !== 'master') throw httpErr(403, 'Solo master cambia el link del atajo');
+  const { atajoUrl } = await req.json().catch(() => ({}));
+  const url = String(atajoUrl || '').trim();
+  if (!atajoUrlValido(url)) throw httpErr(400, 'Pega el link de iCloud del atajo (empieza con https://www.icloud.com/shortcuts/)');
+  const at = await saToken(env, SCOPE_DS);
+  await firestoreSet(env, 'config/voz', {
+    atajoUrl: { stringValue: url }, actualizadoPor: { stringValue: user.uid }, actualizadoEn: { timestampValue: new Date().toISOString() },
+  }, at);
+  await logBitacora(env, at, { uid: user.uid, nombre: `${perfil.nombre || 'Master'} ${url ? 'actualizó' : 'quitó'} el link del atajo de Siri` });
+  return json({ ok: true, atajoUrl: url });
 }
 
 /* ============ /invitacion/crear — residente genera QR de visita ============ */
@@ -390,7 +817,7 @@ async function logVisita(env, o) {
     method: 'POST', headers: { Authorization: 'Bearer ' + at, 'Content-Type': 'application/json' },
     body: JSON.stringify({ writes }),
   });
-  if (!r.ok) console.error(`[bitacora] no se pudo registrar la visita (HTTP ${r.status})`);
+  await avisarSiFalla(r, 'visita');
 }
 
 /* ---- Bitácora de aperturas desde la app hechas por un FAMILIAR ----
@@ -423,17 +850,19 @@ async function logAperturaFamiliar(env, o) {
   const at = await saToken(env, 'https://www.googleapis.com/auth/datastore');
   const id = crypto.randomUUID();
   const comun = {
-    nombre: { stringValue: o.nombre || 'Usuario' }, puerta: { stringValue: o.puerta },
+    nombre: { stringValue: nombreConResultado(o.nombre, o.resultado, o.motivo) }, puerta: { stringValue: o.puerta },
     hogar: { stringValue: o.hogar }, tipo: { stringValue: 'app' },
+    resultado: { stringValue: o.resultado || 'ok' }, ...(o.motivo ? { motivo: { stringValue: o.motivo } } : {}),
     personaId: { stringValue: o.personaId || '' }, familiarDe: { stringValue: o.familiarDe || '' },
     casa: { stringValue: o.casa || '' }, dadoDeAltaNombre: { stringValue: o.dadoDeAltaNombre || '' },
     ts: { timestampValue: new Date().toISOString() },
+    ...camposVia(o),
   };
   const writes = [{
     update: { name: docName(env, `aperturas/${id}`), fields: { uid: { stringValue: o.uid }, ...comun } },
     currentDocument: { exists: false },
   }];
-  if (o.alerta) {
+  if (o.alerta && o.resultado !== 'error') {   // la alerta es de aperturas reales, no de intentos fallidos
     writes.push({
       update: { name: docName(env, `alertas_bitacora/${id}`), fields: {
         aperturaId: { stringValue: id }, tipoAlerta: { stringValue: 'posible-otra-casa' },
@@ -446,7 +875,7 @@ async function logAperturaFamiliar(env, o) {
     method: 'POST', headers: { Authorization: 'Bearer ' + at, 'Content-Type': 'application/json' },
     body: JSON.stringify({ writes }),
   });
-  if (!r.ok) console.error(`[bitacora] no se pudo registrar la apertura del familiar (HTTP ${r.status})`);
+  await avisarSiFalla(r, 'apertura del familiar');
 }
 
 /* Reserva ATÓMICA de un uso (entrada con usos limitados). Transacción de Firestore REST (los
@@ -761,7 +1190,7 @@ async function avisarLimiteFinanzas(env, req, user, perfil, movId) {
       }).catch(() => {});
     }
   } catch (e) {
-    console.error('avisarLimiteFinanzas', e);
+    console.error('avisarLimiteFinanzas', e && e.name);
   }
 }
 
@@ -785,6 +1214,8 @@ async function validarDatosMovimiento(env, body) {
     const jefes = (await personasList(env)).filter(p => esJefe(p));
     const match = jefes.find(j => j.domicilioNorm === domNorm);
     if (!match) throw httpErr(400, `Domicilio no registrado: "${dom}"`);
+    // Una casa de prueba no paga ni entra a la caja: sus pagos ensuciarían ingresos y cobranza.
+    if (esCasaPrueba(match)) throw httpErr(400, `"${match.domicilio}" es una casa de prueba: no registra pagos`);
     casaCanon = match.domicilio;
   }
   return { tipo, concepto: String(concepto).slice(0,120), cat, m, casaCanon };
@@ -1252,17 +1683,20 @@ async function borrarVecino(req, env) {
    la distingue de aperturas de puertas; hogar = uid del staff que actúa, así los
    residentes (que filtran su bitácora por hogar) no la ven — solo staff. */
 async function logBitacora(env, at, { uid, nombre }) {
-  await fetch(`${fsBase(env)}/aperturas`, {
-    method:'POST', headers:{ Authorization:'Bearer '+at, 'Content-Type':'application/json' },
-    body: JSON.stringify({ fields: {
-      uid:{stringValue:uid},
-      nombre:{stringValue:nombre},
-      puerta:{stringValue:'gestion'},
-      hogar:{stringValue:uid},
-      tipo:{stringValue:'gestion'},
-      ts:{timestampValue:new Date().toISOString()},
-    }}),
-  });
+  try {
+    const r = await fetch(`${fsBase(env)}/aperturas`, {
+      method:'POST', headers:{ Authorization:'Bearer '+at, 'Content-Type':'application/json' },
+      body: JSON.stringify({ fields: {
+        uid:{stringValue:uid},
+        nombre:{stringValue:nombre},
+        puerta:{stringValue:'gestion'},
+        hogar:{stringValue:uid},
+        tipo:{stringValue:'gestion'},
+        ts:{timestampValue:new Date().toISOString()},
+      }}),
+    });
+    await avisarSiFalla(r, 'gestión');
+  } catch (e) { console.error('[bitacora] excepción en logBitacora:', e && e.name); }
 }
 
 /* ===========================================================
@@ -1766,6 +2200,12 @@ function domicilioDe(p, byId) {
    cuenta como casa (cobranza, cupo, anti-duplicado de domicilio: el domicilio queda libre). */
 const esBaja = p => !!p && p.estado === 'baja';
 function esJefe(p) { return p.rol === 'residente' && !p.jefeId && !esBaja(p); }
+/* Casa de prueba: un jefe que SOLO el master marca (vía /personas/casa-prueba; personas no es
+   escribible desde el cliente) para probar la app en producción. Abre puertas, usa Siri, recibe
+   avisos y se puede suspender o revocar a mano como cualquiera, pero NO cuenta en cobranza,
+   morosidad automática, recordatorios ni aviso de pago, conteo de casas activas, quórum ni votos. */
+const esCasaPrueba = p => !!p && p.casaPrueba === true;
+function esCasaCobrable(p) { return esJefe(p) && !esCasaPrueba(p); }
 
 /* Proyecta la persona a usuarios/{uid} (solo si tiene cuenta) para reglas/getPerfil/abrir.
    updateMask para NO borrar el fcmToken que escribe el cliente. */
@@ -2089,6 +2529,32 @@ async function adminPersona(req, env) {
   return json({ ok:true, id, esAdmin });
 }
 
+/* ============ /personas/casa-prueba — SOLO master: marca o desmarca una casa de prueba ============
+   Solo un jefe de familia (la casa). El cliente nunca escribe personas/{id} (reglas), así que
+   este es el único camino para poner o quitar la marca. Queda en la bitácora general. */
+async function casaPruebaPersona(req, env) {
+  const user = await requireAuth(req, env);
+  const perfil = await getPerfil(env, user.uid);
+  if (!perfil || perfil.rol !== 'master') throw httpErr(403, 'Solo master marca casas de prueba');
+
+  const { id, casaPrueba } = await req.json();
+  if (!id || !/^[A-Za-z0-9-]{10,64}$/.test(id)) throw httpErr(400, 'id inválido');
+  if (typeof casaPrueba !== 'boolean') throw httpErr(400, 'casaPrueba debe ser true o false');
+
+  const at = await saToken(env, 'https://www.googleapis.com/auth/datastore');
+  const all = await personasList(env, at);
+  const p = all.find(x => x.id === id);
+  if (!p) throw httpErr(404, 'Persona no existe');
+  if (!esJefe(p)) throw httpErr(400, 'Solo una casa (jefe de familia) puede ser casa de prueba');
+
+  await firestoreActualizarCampos(env, `personas/${id}`, { casaPrueba:{booleanValue:casaPrueba} }, 'Persona');
+  await logBitacora(env, at, {
+    uid: user.uid,
+    nombre: `${perfil.nombre || 'Master'} ${casaPrueba ? 'marcó como CASA DE PRUEBA' : 'quitó la marca de casa de prueba a'} ${p.nombre}${p.domicilio ? ' ('+p.domicilio+')' : ''}`,
+  });
+  return json({ ok:true, id, casaPrueba });
+}
+
 /* /personas/listar — SOLO staff. Devuelve todo el padrón con domicilio resuelto (familiar
    hereda el del jefe) + el conteo de CASAS ACTIVAS (jefes activos) para el termómetro. */
 async function listarPersonas(req, env) {
@@ -2106,12 +2572,13 @@ async function listarPersonas(req, env) {
     domicilio: domicilioDe(p, byId), domicilioNorm: p.domicilioNorm || '',
     registrado: !!p.uid,
     esAdmin: p.esAdmin === true,   // FASE 7: para la etiqueta y el botón de master en Gestión
+    casaPrueba: esCasaPrueba(p),   // etiqueta "PRUEBA" y botón de master en Gestión
     dadoDeAltaNombre: p.dadoDeAltaNombre || '',   // v13: quién dio de alta al familiar
     duplicadoEstado: p.duplicadoEstado ?? null,   // 'activa' = alta con teléfono/nombre repetido, pendiente de revisar
     duplicadoCon: p.duplicadoCon ?? null,
     bajaMotivo: p.bajaMotivo ?? null, bajaEn: p.bajaEn ?? null, bajaNombre: p.bajaNombre ?? null,
   }));
-  const casasActivas = all.filter(p => esJefe(p) && (p.estado || 'activo') === 'activo').length;
+  const casasActivas = all.filter(p => esCasaCobrable(p) && (p.estado || 'activo') === 'activo').length;
   return json({ personas, casasActivas });
 }
 
@@ -2149,6 +2616,7 @@ async function pendientesPersonas(req, env) {
       creadoEn: p.creadoEn || null,
       liga, historial,
       duplicadoEstado: p.duplicadoEstado ?? null,
+      casaPrueba: esCasaPrueba(p),
     };
   }).sort((a, b) => String(b.creadoEn || '').localeCompare(String(a.creadoEn || '')));
   return json({ pendientes });
@@ -2618,7 +3086,7 @@ async function resumenFinanzas(req, env) {
   // FASE 6.5 (corregido): el total es el # de JEFES de familia (una casa = un jefe),
   // ACTIVOS Y SUSPENDIDOS. Se revoca el criterio de FASE 5 de excluir suspendidos: si un
   // suspendido no cuenta en el denominador, el % de cobranza mentiría.
-  const totalCasas = (await personasList(env)).filter(p => esJefe(p)).length;
+  const totalCasas = (await personasList(env)).filter(p => esCasaCobrable(p)).length;   // sin casas de prueba
 
   return json({
     ingreso, egreso, balance: ingreso - egreso,          // balance = neto del MES (como antes)
@@ -2687,7 +3155,7 @@ async function reporteAperturas(req, env) {
   const filas = ((await r.json()) || []).filter(x => x.document).map(x => readDoc(x.document.fields));
   const registros = filas.slice(0, REPORTE_MAX_REG).map(d => ({
     ts: d.ts, puerta: d.puerta || '', resultado: d.resultado === 'error' ? 'error' : 'ok',
-    motivo: d.resultado === 'error' ? (d.motivo || '') : '', via: 'App',
+    motivo: d.resultado === 'error' ? (d.motivo || '') : '', via: d.via === 'voz' ? 'Siri' : 'App',
   }));
   const exitosas = registros.filter(x => x.resultado === 'ok').length;
   return json({ ...vacio, total: registros.length, exitosas, fallidas: registros.length - exitosas,
@@ -2786,7 +3254,6 @@ function writesInvalidarSaldos(env, tsMov) {
   return out;
 }
 
-
 /* ============ /finanzas/cobranza — SOLO staff ============
    Dos listas de casas (JEFES de familia, ACTIVAS y SUSPENDIDAS) para cobrar sin adivinar:
    las que ya pagaron Cuota este mes y las que no. Cada casa lleva su domicilio, el nombre
@@ -2820,8 +3287,8 @@ async function cobranzaFinanzas(req, env) {
 
   const cfg = await leerConfigCobranza(env);
 
-  // TODAS las casas (jefes), activas y suspendidas.
-  const casas = (await personasList(env)).filter(p => esJefe(p));
+  // TODAS las casas (jefes), activas y suspendidas — menos las casas de prueba.
+  const casas = (await personasList(env)).filter(p => esCasaCobrable(p));
   const pagaron = [], sinPago = [];
   for (const c of casas) {
     const estado = calcularEstadoCuenta({ altaCasa: c.creadoEn, cfg, pagosCuotaPorCasa: pagosPorCasa.get(c.domicilioNorm) });
@@ -2852,6 +3319,11 @@ async function estadoCuentaFinanzas(req, env) {
   if (!jefe) throw httpErr(404, 'Tu casa no está en el padrón');
 
   const cfg = await leerConfigCobranza(env);
+  // Casa de prueba: no paga cuota → nunca tiene adeudo ni aviso de corte.
+  if (esCasaPrueba(jefe)) {
+    return json({ ok:true, cuotaMensual: cfg.cuotaMensual, mesesTranscurridos: 0, montoEsperado: 0, montoPagado: 0,
+      adeudo: 0, alCorriente: true, avisoCorte: null, casaPrueba: true });
+  }
   const pagos = [];
   for (const doc of await firestoreList(env, 'finanzas')) {
     const d = readDoc(doc.fields);
@@ -2952,7 +3424,8 @@ async function casasConAdeudo(env, at, cfg, ahora, soloDomNorm) {
   }
   const all = await personasList(env, at);
   const morosas = [];
-  for (const jefe of all.filter(p => esJefe(p) && p.estado === 'activo' && (!soloDomNorm || p.domicilioNorm === soloDomNorm))) {
+  // Sin casas de prueba: de aquí salen el corte automático por mora, los recordatorios y el aviso de pago.
+  for (const jefe of all.filter(p => esCasaCobrable(p) && p.estado === 'activo' && (!soloDomNorm || p.domicilioNorm === soloDomNorm))) {
     const estado = calcularEstadoCuenta({ altaCasa: jefe.creadoEn, cfg, pagosCuotaPorCasa: pagosPorCasa.get(jefe.domicilioNorm), ...(ahora ? { ahora } : {}) });
     if (estado.adeudo > 0) morosas.push({ jefe, estado });
   }
@@ -3089,7 +3562,7 @@ async function enviarRecordatoriosPago(env, ahora = ahoraHermosillo()) {
     }
     return { ...res, dia: plan.dia };
   } catch (e) {
-    console.error('enviarRecordatoriosPago', e);
+    console.error('enviarRecordatoriosPago', e && e.name);
     return res;
   }
 }
@@ -3185,7 +3658,7 @@ async function intentarReactivarPorPago(env, casaCanon) {
     await logBitacora(env, at, { uid:'sistema', nombre:
       `Sistema reactivó a ${jefe.nombre}${jefe.domicilio ? ' ('+jefe.domicilio+')' : ''} tras registrar pago que salda su adeudo` });
   } catch (e) {
-    console.error('intentarReactivarPorPago', e);
+    console.error('intentarReactivarPorPago', e && e.name);
   }
 }
 
@@ -3521,10 +3994,10 @@ async function conTx(env, fn, tries = 4) {
   throw httpErr(409, 'Conflicto de concurrencia, reintenta');
 }
 
-// # de casas (jefes) activas del padrón — mismo criterio que /personas/listar.
+// # de casas (jefes) activas del padrón, sin casas de prueba — mismo criterio que /personas/listar.
 async function contarCasasActivas(env, at) {
   const all = await personasList(env, at);
-  return all.filter(p => esJefe(p) && (p.estado || 'activo') === 'activo').length;
+  return all.filter(p => esCasaCobrable(p) && (p.estado || 'activo') === 'activo').length;
 }
 // Borra la liga privada. soloVotos=true: solo voto__* (al congelar, conservando tally y throttles).
 // soloVotos=false: TODO _privado (al cerrar). Best-effort, fuera de transacción.
@@ -3692,6 +4165,10 @@ async function votarVotacion(req, env) {
   const perfil = await getPerfil(env, user.uid);
   if (!esJefePerfil(perfil)) throw httpErr(403, 'Solo el jefe de una casa puede votar');
   if (perfil.suspendido || (perfil.estado || 'activo') !== 'activo') throw httpErr(403, 'La casa está suspendida');
+  // Una casa de prueba no cuenta en el quórum, así que tampoco vota (su voto movería el resultado).
+  const atP = await saToken(env, 'https://www.googleapis.com/auth/datastore');
+  const pdoc = perfil.personaId ? await getDoc(env, atP, `personas/${perfil.personaId}`) : null;
+  if (esCasaPrueba(pdoc ? readDoc(pdoc.fields) : null)) throw httpErr(403, 'Las casas de prueba no votan');
   const { opcion } = await req.json();
   if (!opcion || typeof opcion !== 'string') throw httpErr(400, 'Falta la opción');
 
@@ -3974,6 +4451,12 @@ async function firestoreList(env, coleccion) {
   } while (pageToken);
   return docs;
 }
+async function getInvitacion(env, jti) {
+  const at = await saToken(env, 'https://www.googleapis.com/auth/datastore');
+  const r = await fetch(`${fsBase(env)}/invitaciones/${jti}`, { headers:{ Authorization:'Bearer '+at } });
+  if (!r.ok) return null;
+  return readDoc((await r.json()).fields);
+}
 /* Busca una invitación de visita por el HASH de su token opaco (modelo QR sin datos).
    Equality sobre un solo campo → Firestore lo indexa solo, sin índice compuesto. Devuelve
    el doc con su id (jti) para poder actualizar usosRestantes, o null si no existe. */
@@ -4091,16 +4574,35 @@ async function firestoreActualizarCampos(env, path, fields, label = 'Documento')
   if (r.status === 404 || r.status === 400) throw httpErr(404, `${label} no existe`);
   if (!r.ok) throw httpErr(500, 'Firestore update falló');
 }
+/* Revisa la respuesta de una escritura de bitácora: si falló, deja en el log de Cloudflare el
+   status y el cuerpo del error de Firestore (nunca el token ni secrets). */
+async function avisarSiFalla(r, etiqueta) {
+  if (r && r.ok) return;
+  const cuerpo = r ? String(await r.text().catch(() => '')).slice(0, 300) : '';
+  console.error(`[bitacora] ${etiqueta} falló: HTTP ${r ? r.status : '?'} ${cuerpo}`);
+}
+/* La bitácora actual pinta `nombre`: un intento fallido se marca ahí para no verse como éxito. */
+function nombreConResultado(nombre, resultado, motivo) {
+  const n = nombre || 'Usuario';
+  return resultado === 'error' ? `${n} · intento fallido (${motivo || 'error'})` : n;
+}
 async function logApertura(env, o) {
-  const at = await saToken(env, 'https://www.googleapis.com/auth/datastore');
-  await fetch(`${fsBase(env)}/aperturas`, {
-    method:'POST', headers:{ Authorization:'Bearer '+at, 'Content-Type':'application/json' },
-    body: JSON.stringify({ fields: {
-      uid:{stringValue:o.uid}, nombre:{stringValue:o.nombre||'Usuario'},
+  try {
+    const at = await saToken(env, 'https://www.googleapis.com/auth/datastore');
+    const campos = {
+      uid:{stringValue:o.uid}, nombre:{stringValue:nombreConResultado(o.nombre, o.resultado, o.motivo)},
       puerta:{stringValue:o.puerta}, hogar:{stringValue:o.hogar},
       tipo:{stringValue:o.tipo}, ts:{timestampValue:new Date().toISOString()},
-    }}),
-  });
+      resultado:{stringValue:o.resultado || 'ok'},
+    };
+    if (o.motivo) campos.motivo = { stringValue: o.motivo };
+    Object.assign(campos, camposVia(o));
+    const r = await fetch(`${fsBase(env)}/aperturas`, {
+      method:'POST', headers:{ Authorization:'Bearer '+at, 'Content-Type':'application/json' },
+      body: JSON.stringify({ fields: campos }),
+    });
+    await avisarSiFalla(r, 'apertura');
+  } catch (e) { console.error('[bitacora] excepción en logApertura:', e && e.name); }
 }
 async function notificarResidente(env, residenteUid, mensaje) {
   const perfil = await getPerfil(env, residenteUid);
