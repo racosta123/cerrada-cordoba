@@ -1,5 +1,5 @@
 /* ===========================================================
-   Cerrada Córdoba · pdf-cordoba.js (port del módulo de La Marquesa, con la identidad de Córdoba)
+   Cerrada Córdoba · pdf-cordoba.js
    Módulo ÚNICO de presentación de todos los PDF de la app (recibo de pago, reporte financiero
    del mes, historial de pagos por casa y reporte de aperturas). Aquí vive TODO el estilo:
    encabezado con el logo, tarjetas de resumen, fichas, tablas y pie. Los generadores solo

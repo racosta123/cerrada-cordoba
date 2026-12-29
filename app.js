@@ -10,10 +10,41 @@ firebase.initializeApp(CONFIG.firebase);
 const auth = firebase.auth();
 const db   = firebase.firestore();
 
-/* App Check (reCAPTCHA v3) — protege Firestore y el Worker de abuso */
-if (CONFIG.appCheckSiteKey) {
-  firebase.appCheck().activate(CONFIG.appCheckSiteKey, true);
+/* ---- Carga diferida de scripts ----
+   Las librerías pesadas (QR, PDF, gráficas) y los SDK de Firebase que no se usan al abrir NO van
+   en index.html: se piden aquí solo cuando hacen falta. Mismos archivos de vendor/ (y de gstatic
+   con la versión fijada), que el service worker deja en caché para que funcionen sin red. */
+const FIREBASE_SDK = 'https://www.gstatic.com/firebasejs/10.12.2/';
+const LIBS = {
+  qr:    ['vendor/qrcode.min.js'],
+  pdf:   ['vendor/jspdf.umd.min.js', 'vendor/jspdf.plugin.autotable.min.js', 'pdf-cordoba.js'],   // en orden: autotable necesita jsPDF; pdf-cordoba (estilo único de los PDF) usa ambos
+  chart: ['vendor/chart.umd.min.js'],
+};
+const scriptsCargando = new Map();   // src → Promise
+function cargarScript(src){
+  if (scriptsCargando.has(src)) return scriptsCargando.get(src);
+  const p = new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = src;
+    s.onload = () => resolve();
+    s.onerror = () => { scriptsCargando.delete(src); s.remove(); reject(new Error('No se pudo cargar ' + src)); };
+    document.head.appendChild(s);
+  });
+  scriptsCargando.set(src, p);
+  return p;
 }
+async function cargarLib(nombre){
+  for (const src of LIBS[nombre]) await cargarScript(src);   // en orden
+}
+
+/* App Check (reCAPTCHA v3) — protege Firestore y el Worker de abuso. Mientras appCheckSiteKey
+   esté vacío no se descarga su SDK; al poner la clave se carga y se activa ANTES de que la app
+   lea Firestore o llame al Worker (onAuthStateChanged, login y authedFetch esperan a appCheckListo). */
+const appCheckListo = CONFIG.appCheckSiteKey
+  ? cargarScript(FIREBASE_SDK + 'firebase-app-check-compat.js')
+      .then(() => firebase.appCheck().activate(CONFIG.appCheckSiteKey, true))
+      .catch(e => console.error('App Check', e))
+  : Promise.resolve();
 
 const WORKER = CONFIG.workerUrl;        // ej. https://cordoba-proxy.<subdominio>.workers.dev
 const DOORS = [
@@ -60,6 +91,7 @@ async function authedFetch(path, body){
   const headers = { 'Content-Type':'application/json', 'Authorization':'Bearer '+token };
   // App Check token (si está activo) para el Worker
   try {
+    await appCheckListo;
     if (firebase.appCheck && CONFIG.appCheckSiteKey){
       const ac = await firebase.appCheck().getToken();
       if (ac?.token) headers['X-Firebase-AppCheck'] = ac.token;
@@ -94,6 +126,7 @@ async function doLogin(){
   if (!email || !pass){ $('#loginErr').textContent = 'Completa correo y contraseña'; return; }
   btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>';
   try {
+    await appCheckListo;
     await auth.signInWithEmailAndPassword(email, pass);
   } catch(e){
     $('#loginErr').textContent = mapAuthError(e.code);
@@ -276,6 +309,7 @@ auth.onAuthStateChanged(async user => {
   if (!user){ showLogin(); return; }
   cancelarLimiteArranque();   // ya hay sesión: el límite de 8 s ya no debe mandar al login
   if (!navigator.onLine){ entrarSinConexion(user); return; }
+  await appCheckListo;
   await validarYEntrar(user, false);
 });
 
@@ -320,15 +354,17 @@ function enterApp(){
   watchFinanzas();
   if (ME.rol==='residente' || ME.rol==='esclavo') watchInvites();
   setupMiFamilia();
+  setupVoz();
   registerPush();
   refrescarAvisoPago(true);
 }
 
 /* Todos los PDF salen de pdf-cordoba.js (módulo único de estilo: encabezado con el logo, tarjetas,
-   tablas y pie). prepararPDF() carga el logo (assets/logo-cordoba.jpg) y la Poppins local de vendor/ (jsPDF ya
-   viene cargado en index.html). Se adelanta al abrir Finanzas o la hoja del recibo, y los botones la
-   esperan antes de armar el PDF. Si el logo o las fuentes no llegan (p.ej. sin red), el PDF sale igual sin ellos. */
+   tablas y pie). prepararPDF() carga jsPDF + ese módulo y luego el logo (assets/logo-cordoba.jpg) y la
+   Poppins local de vendor/. Se adelanta al abrir Finanzas o la hoja del recibo, y los botones la esperan
+   antes de armar el PDF. Si el logo o las fuentes no llegan (p.ej. sin red), el PDF sale igual sin ellos. */
 async function prepararPDF(){
+  await cargarLib('pdf');
   await CordobaPDF.preparar();
 }
 
@@ -397,6 +433,8 @@ function buildTabs(){
   $('#susAutoSection').classList.toggle('hidden', !isStaff);
   $('#recSimularBtn').classList.toggle('hidden', !(ME.rol === 'master' || ME.rol === 'admin'));   // cosmético; el Worker revalida
   $('#ccLinkField').classList.toggle('hidden', ME.rol !== 'master');
+  $('#vozAdminSection').classList.toggle('hidden', !isStaff);          // llaves de voz: staff (el Worker revalida)
+  $('#vozAtajoField').classList.toggle('hidden', ME.rol !== 'master');  // link del atajo: solo master
   if (isStaff) cargarConfigCobranza();
 }
 
@@ -410,7 +448,7 @@ function switchTab(id, btn){
   $$('.tab').forEach(t => t.classList.remove('active'));
   btn.classList.add('active');
   if (id !== 'votaciones' && votUnsub){ votUnsub(); votUnsub = null; }
-  if (id === 'finanzas') resizeFinCharts();
+  if (id === 'finanzas'){ activarFinanzasStaff(); resizeFinCharts(); }
   if (id === 'votaciones') loadVotaciones();
   if (id === 'admin') refrescarGestion();   // padrón al día cada vez que se abre Gestión
 }
@@ -633,7 +671,10 @@ function filaBitacora(a, alerta){
       ? `<div class="mov-liga">Invitado por ${esc(a.invitadoPor || '—')}${a.casa ? ' · ' + esc(a.casa) : ''}</div>` : '')
     : (a.familiarDe
       ? `<div class="mov-liga">Familiar de ${esc(a.familiarDe)}${a.casa ? ' · ' + esc(a.casa) : ''}`
-        + `${a.dadoDeAltaNombre ? ' · dado de alta por ' + esc(a.dadoDeAltaNombre) : ''}</div>` : '');
+        + `${a.dadoDeAltaNombre ? ' · dado de alta por ' + esc(a.dadoDeAltaNombre) : ''}</div>` : '')
+    // Apertura con la llave de voz: "vía Siri · <dispositivo> · <casa>".
+    + (a.via === 'voz'
+      ? `<div class="mov-liga">🎙️ Vía Siri${a.dispositivo ? ' · ' + esc(a.dispositivo) : ''}${a.casa && !a.familiarDe ? ' · ' + esc(a.casa) : ''}</div>` : '');
   const alertaHtml = alerta
     ? `<div class="mov-liga bad">⚠️ ${alerta.tipoAlerta === 'posible-otra-casa' ? 'Posible residente de otra casa' : 'Posible residente suspendido'}`
       + ` · coincide con ${esc(alerta.coincideCon || '')}</div>` : '';
@@ -690,6 +731,7 @@ function segPick(e, sel, set, attr){
 }
 
 function openInviteSheet(){
+  cargarLib('qr').catch(() => {});   // se adelanta mientras escribe el nombre; generateInvite la espera
   $('#inviteForm').classList.remove('hidden');
   $('#inviteResult').classList.add('hidden');
   $('#visitorName').value = '';
@@ -711,6 +753,7 @@ async function generateInvite(){
       hogar: ME.rol==='residente' ? ME.uid : (ME.residenteUid || ME.uid),
     });
     // r.payload = token opaco (cadena aleatoria sin datos) que va dentro del QR; los datos reales viven en Firestore
+    await cargarLib('qr');
     const dataUrl = await QRCode.toDataURL(r.payload, { margin:1, width:460, errorCorrectionLevel:'M' });
     $('#qrImg').src = dataUrl;
     $('#qrMeta').textContent = `${name} · válido ${inviteDur} h`;
@@ -830,6 +873,7 @@ async function buildInviteCard({ payload, name, dur, uses, expira, pin }){
   roundRectPath(ctx, boxX, boxY, boxW, boxH, 40); ctx.fill();
   const pad = 70, qs = boxW - pad * 2;
   // QR generado al tamaño exacto del recuadro → nítido y escaneable.
+  await cargarLib('qr');
   const qrUrl = await QRCode.toDataURL(payload, { margin: 1, width: qs, errorCorrectionLevel: 'M' });
   const qr = await loadImage(qrUrl);
   ctx.imageSmoothingEnabled = false;
@@ -889,6 +933,7 @@ async function shareQR({ payload, name, dur, uses, expira, pin }){
   let img = file;
   if (!img){   // si la tarjeta falló, al menos el QR crudo
     try {
+      await cargarLib('qr');
       const qrUrl = await QRCode.toDataURL(payload, { margin: 1, width: 560, errorCorrectionLevel: 'M' });
       const b = await (await fetch(qrUrl)).blob();
       img = new File([b], 'acceso-cordoba.png', { type: 'image/png' });
@@ -942,24 +987,29 @@ function esJefeP(p){ return p.rol === 'residente' && !p.jefeId && !esBajaP(p); }
 function jefes(){ return personasCache.filter(esJefeP); }
 
 let personasError = '';   // texto del último fallo de /personas/listar ('' = sin error)
-async function cargarPersonas(){
-  try {
-    const r = await authedFetch('/personas/listar', {});
-    personasCache = Array.isArray(r.personas) ? r.personas : [];
-    personasError = '';
-  } catch(e){
-    // No se vacía la lista en silencio: se conserva lo último bueno y se avisa con Reintentar.
-    console.error('cargarPersonas', e);
-    personasError = (e && e.message) || 'No se pudo cargar';
-  }
+let personasEnVuelo = null;   // si ya hay una /personas/listar en curso, se reutiliza (sin llamadas dobles)
+function cargarPersonas(){
+  if (personasEnVuelo) return personasEnVuelo;
+  personasEnVuelo = (async () => {
+    try {
+      const r = await authedFetch('/personas/listar', {});
+      personasCache = Array.isArray(r.personas) ? r.personas : [];
+      personasError = '';
+    } catch(e){
+      // No se vacía la lista en silencio: se conserva lo último bueno y se avisa con Reintentar.
+      console.error('cargarPersonas', e);
+      personasError = (e && e.message) || 'No se pudo cargar';
+    }
+  })().finally(() => { personasEnVuelo = null; });
+  return personasEnVuelo;
 }
 /* recarga el padrón y refresca TODO lo que depende de él: la lista y, si Finanzas ya se
-   pintó, la cobranza (termómetro + listas pagaron/sin pago, conteo del Worker). */
+   abrió, la cobranza (termómetro + listas pagaron/sin pago, conteo del Worker). */
 async function refrescarPersonas(sinCobranza){
   await Promise.all([cargarPersonas(), cargarPendientes()]);
   renderPersonas();
   renderPendientes();
-  if (!sinCobranza && finMonths.length) cargarCobranza();
+  if (!sinCobranza && finStaffActivo) cargarCobranza();
 }
 async function loadPersonas(){ await refrescarPersonas(); }
 /* Gestión: una sola carga por apertura/clic. Si ya hay una en vuelo se reutiliza (sin cadenas). */
@@ -968,6 +1018,7 @@ function refrescarGestion(){
   if (gestionCargando) return gestionCargando;
   const btn = $('#refreshPersonasBtn'); if (btn) btn.disabled = true;
   if (ME.rol === 'master') cargarDispositivos();   // solo lista (no consulta a Shelly Cloud)
+  cargarVozAdmin();
   gestionCargando = refrescarPersonas(true).finally(() => { gestionCargando = null; if (btn) btn.disabled = false; });
   return gestionCargando;
 }
@@ -1022,7 +1073,7 @@ function renderPendientes(){
     if (!esAdm || ME.rol === 'master') acts += `<button class="row-act danger" data-act="cancelar-alta" data-id="${p.id}">Cancelar alta</button>`;
     return `<div class="row${p.duplicadoEstado==='activa'?' alerta':''}"><div class="ri">${esc(((p.nombre||'?').trim()[0]||'?').toUpperCase())}</div>`
       + `<div class="rt"><div class="a">${esc(titulo)}</div><div class="b">${esc(sub)}</div></div>`
-      + `<div class="tags"><span class="tag${p.liga.estado==='viva'?' in':''}">${p.liga.estado==='viva'?'Liga vigente':p.liga.estado==='vencida'?'Vencida':'Sin liga'}</span></div></div>`
+      + `<div class="tags">${p.casaPrueba ? '<span class="tag prueba">PRUEBA</span>' : ''}<span class="tag${p.liga.estado==='viva'?' in':''}">${p.liga.estado==='viva'?'Liga vigente':p.liga.estado==='vencida'?'Vencida':'Sin liga'}</span></div></div>`
       + (acts ? `<div class="persona-acts">${acts}</div>` : '');
   }).join('');
 }
@@ -1261,6 +1312,8 @@ function personaRow(p){
     : (p.registrado ? `<span class="tag in">Registrado</span>` : `<span class="tag">Sin cuenta</span>`);
   // FASE 7: un jefe con permiso de admin se distingue en el padrón.
   const tagAdmin = p.esAdmin ? `<span class="tag">🛡 Admin</span>` : '';
+  // Casa de prueba (la marca SOLO el master): no cuenta en cobranza, morosidad, conteos ni quórum.
+  const tagPrueba = p.casaPrueba ? `<span class="tag prueba">PRUEBA</span>` : '';
 
   // Acciones (delegadas por data-act). Al master no se le toca; tampoco a tu propia fila.
   let acts = '';
@@ -1275,6 +1328,9 @@ function personaRow(p){
     // las dos cosas). Un familiar no puede serlo; un admin puro ya es staff por su rol.
     if (ME.rol === 'master' && !esFam && !esAdmin)
       acts += `<button class="row-act" data-act="admin" data-id="${p.id}">${p.esAdmin ? 'Quitar admin' : '🛡 Hacer admin'}</button>`;
+    // Casa de prueba: SOLO master y solo sobre un jefe de familia (el Worker revalida).
+    if (ME.rol === 'master' && !esFam && !esAdmin)
+      acts += `<button class="row-act" data-act="casa-prueba" data-id="${p.id}">${p.casaPrueba ? 'Quitar PRUEBA' : '🧪 Casa de prueba'}</button>`;
     if (ME.rol === 'master')
       acts += `<button class="row-act danger" data-act="baja" data-id="${p.id}">Dar de baja</button>`
             + `<button class="row-act danger" data-act="borrar" data-id="${p.id}">Borrar</button>`;
@@ -1303,7 +1359,7 @@ function personaRow(p){
   return `<div class="row${(alFam || dup) ? ' alerta' : ''}">`
       + `<div class="ri">${esc(((p.nombre||'?').trim()[0]||'?').toUpperCase())}</div>`
       + `<div class="rt"><div class="a">${titulo}</div>${sub?`<div class="b">${sub}</div>`:''}</div>`
-      + `<div class="tags">${tagEstado}${tagAdmin}${tagCuenta}</div>`
+      + `<div class="tags">${tagPrueba}${tagEstado}${tagAdmin}${tagCuenta}</div>`
     + `</div>` + alertaLine + dupLine + motivoLine + (acts ? `<div class="persona-acts">${acts}</div>` : '');
 }
 
@@ -1359,6 +1415,7 @@ $('#personasList')?.addEventListener('click', e => {
     case 'suspender': abrirPersonaSuspenderSheet(p); break;
     case 'reactivar': cambiarEstadoPersona(p, 'reactivar', b); break;
     case 'admin':     cambiarAdminPersona(p, b); break;
+    case 'casa-prueba': cambiarCasaPrueba(p, b); break;
     case 'borrar':    abrirPersonaDelSheet(p); break;
     case 'baja':      abrirPersonaBajaSheet(p); break;
     case 'revisar-alerta': revisarAlertaFamiliar(p, b); break;
@@ -1378,6 +1435,24 @@ async function cambiarAdminPersona(p, btn){
   } catch(e){
     toast(e.message || 'No se pudo cambiar el permiso', 'bad');
     btn.disabled = false; btn.textContent = orig;
+  }
+}
+async function cambiarCasaPrueba(p, btn){
+  const marcar = !p.casaPrueba;
+  if (btn.dataset.armado !== '1'){   // dos toques: es una marca que saca a la casa de cobranza
+    btn.dataset.armado = '1'; const orig = btn.textContent; btn.textContent = '¿Seguro? Toca de nuevo';
+    setTimeout(() => { if (btn.isConnected && btn.dataset.armado === '1'){ btn.dataset.armado = ''; btn.textContent = orig; } }, 4000);
+    return;
+  }
+  btn.dataset.armado = '';
+  btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>';
+  try {
+    await authedFetch('/personas/casa-prueba', { id: p.id, casaPrueba: marcar });
+    toast(marcar ? `${p.domicilio || p.nombre} es casa de PRUEBA: no cuenta en cobranza ni conteos` : `${p.domicilio || p.nombre} ya no es casa de prueba`, 'ok');
+    await refrescarPersonas();
+  } catch(e){
+    toast(e.message || 'No se pudo cambiar la marca', 'bad');
+    btn.disabled = false; btn.textContent = marcar ? '🧪 Casa de prueba' : 'Quitar PRUEBA';
   }
 }
 
@@ -1993,25 +2068,34 @@ function watchFinanzas(){
   const { label } = monthRange();
   $('#finMonth').textContent = 'Finanzas · ' + label;
 
-  if (isStaff){
-    // FASE 6.5: el padrón alimenta los dropdowns; la cobranza (termómetro + listas pagaron/
-    // sin pago) la calcula el Worker. Carga el padrón primero (para el dropdown de detalle)
-    // y luego la cobranza.
-    prepararPDF().catch(() => {});   // se adelantan logo y fuentes del reporte PDF; no bloquea nada
-    cargarPersonas().then(() => cargarCobranza());
-    unsubFin = db.collection('finanzas')
-      .where('ts','>=',finMonths[0].start)
-      .orderBy('ts','desc').limit(1200)
-      .onSnapshot(snap => {
-        finTodos = [];
-        snap.forEach(doc => finTodos.push({ id: doc.id, ...doc.data() }));
-        finCache = finTodos.filter(m => !esCanceladoMov(m));
-        renderFinanzas();
-      }, err => { console.error(err); $('#movList').innerHTML='<div class="empty">Sin acceso a finanzas</div>'; });
-  } else {
+  // Staff: los movimientos (hasta 1 200 docs), las gráficas y la cobranza NO se cargan al abrir
+  // la app, sino la primera vez que se entra a la pestaña Finanzas (activarFinanzasStaff).
+  unsubFin = null;
+  finStaffActivo = false;
+  if (!isStaff){
     loadResumenResidente();
     cargarMiEstadoCuenta();
   }
+}
+
+let finStaffActivo = false;   // el listener de finanzas (staff) ya está corriendo
+function activarFinanzasStaff(){
+  if (finStaffActivo || !ME || !enModoStaff()) return;
+  finStaffActivo = true;
+  prepararPDF().catch(() => {});   // se adelantan jsPDF, logo y fuentes del reporte PDF; no bloquea nada
+  // FASE 6.5: el padrón alimenta los dropdowns; la cobranza (termómetro + listas pagaron/
+  // sin pago) la calcula el Worker y se pide en renderFinanzas(). El padrón normalmente ya
+  // lo cargó buildTabs(); solo si no hay se pide (cargarPersonas reutiliza una en curso).
+  if (!personasCache.length) cargarPersonas().then(() => renderCobranza());
+  unsubFin = db.collection('finanzas')
+    .where('ts','>=',finMonths[0].start)
+    .orderBy('ts','desc').limit(1200)
+    .onSnapshot(snap => {
+      finTodos = [];
+      snap.forEach(doc => finTodos.push({ id: doc.id, ...doc.data() }));
+      finCache = finTodos.filter(m => !esCanceladoMov(m));
+      renderFinanzas();
+    }, err => { console.error(err); $('#movList').innerHTML='<div class="empty">Sin acceso a finanzas</div>'; });
 }
 
 /* -------- resumen agregado para residentes/esclavos (vía Worker) -------- */
@@ -2172,11 +2256,11 @@ $('#sinPagoToggle')?.addEventListener('click', () => {
 });
 
 /* -------- consultar el detalle de un domicilio (solo staff): mismo buscador de domicilio, con TODAS
-   las casas (activas y suspendidas, marcadas). -------- */
+   las casas (activas y suspendidas, marcadas); sin casas de prueba, no son parte de la cobranza. -------- */
 let buscaConsultaCasa = null;   // se crea al primer uso (la función se declara más abajo en el archivo)
 function poblarConsultaCasa(){
   if (!buscaConsultaCasa) buscaConsultaCasa = buscadorDomicilio('consultaCasa', {
-    fuente: () => jefes().slice().sort(ordenDom), alCambiar: renderConsultaCasa, soloAlEscribir: true });
+    fuente: () => jefes().filter(v => !v.casaPrueba).sort(ordenDom), alCambiar: renderConsultaCasa, soloAlEscribir: true });
   buscaConsultaCasa.refrescar();
   renderConsultaCasa();
 }
@@ -2269,7 +2353,7 @@ function cargarSaldoInicial(){
       const r = await authedFetch('/finanzas/resumen', {});
       if (typeof r.saldoInicial === 'number') saldoInicialMes = r.saldoInicial;
     } catch(e){ console.error('saldo inicial', e); }
-    if (enModoStaff() && finMonths.length) pintarSaldoStaff(netoMesStaff());
+    if (finStaffActivo) pintarSaldoStaff(netoMesStaff());
     saldoIniEnVuelo = null;
     if (saldoIniRepetir){ saldoIniRepetir = false; return cargarSaldoInicial(); }
     return saldoInicialMes;
@@ -2305,7 +2389,13 @@ function mesesConMovimientos(byMonth){
 
 /* -------- gráficas (Chart.js) -------- */
 function renderFinCharts(byMonth, curKey){
-  if (typeof Chart === 'undefined') return;
+  if (typeof Chart === 'undefined'){
+    // Chart.js se carga bajo demanda: al llegar se pintan con los datos de ese momento.
+    cargarLib('chart')
+      .then(() => { if (typeof Chart !== 'undefined' && finStaffActivo) renderFinCharts(groupByMonth(), finMonths[finMonths.length-1].key); })
+      .catch(e => console.error('Chart.js', e));
+    return;
+  }
   const gold='#d4af37', goldSoft='#e8c468', ok='#34d399', bad='#f87171', muted='#a1a1aa', text='#f5f5f4', line='#2a2a30';
 
   const labels = finMonths.map(m => m.label);
@@ -2616,8 +2706,8 @@ function buscadorDomicilio(p, { fuente, alCambiar, soloAlEscribir = false }){
   return { set, refrescar, valor: () => $('#' + p).value, fuente };
 }
 const ordenDom = (a,b) => a.domicilio.localeCompare(b.domicilio,'es',{numeric:true});
-// Registrar movimiento: todas las casas (activas y suspendidas: un moroso tiene que poder pagar).
-const buscaMovCasa = buscadorDomicilio('movCasa', { fuente: () => jefes().slice().sort(ordenDom) });
+// Registrar movimiento: una casa de prueba no registra pagos (el Worker lo rechaza).
+const buscaMovCasa = buscadorDomicilio('movCasa', { fuente: () => jefes().filter(v => !v.casaPrueba).sort(ordenDom) });
 function movCasaFuente(){ return buscaMovCasa.fuente(); }
 function poblarCasaSelect(){ buscaMovCasa.refrescar(); }
 function movCasaSet(dom){ buscaMovCasa.set(dom); }
@@ -2712,11 +2802,11 @@ $('#pdfBtn').addEventListener('click', generarPDF);
 /* construye el PDF premium (FASE 0) y devuelve {doc, filename} sin descargar ni compartir —
    generarPDF() y compartirReportePDF() comparten esta misma construcción. */
 async function construirReportePDF(){
-    // jsPDF y Chart.js ya vienen en index.html; logo y fuentes casi siempre ya están (se
+    // bajo demanda (las gráficas del PDF usan Chart.js); jsPDF, logo y fuentes casi siempre ya están (se
     // adelantan al abrir Finanzas) y prepararPDF no deja el PDF sin salir por el logo o las fuentes.
     // El saldo inicial del mes se pide fresco al Worker: sin él no se arma el reporte (un saldo
     // final inventado sería peor que un error).
-    const [, saldoIni] = await Promise.all([prepararPDF(), cargarSaldoInicial()]);
+    const [, , saldoIni] = await Promise.all([prepararPDF(), cargarLib('chart'), cargarSaldoInicial()]);
     if (typeof saldoIni !== 'number') throw new Error('No se pudo obtener el saldo inicial del mes');
     const { label } = monthRange();
 
@@ -2752,12 +2842,45 @@ async function construirReportePDF(){
 }
 
 /* botón "Reporte PDF": solo descarga */
+/* ---- Compartir / descargar PDF sin subir nada a ningún servidor ----
+   El PDF solo sale del teléfono cuando el usuario elige compartirlo. descargarPDFArchivo arma
+   un <a download> con blob URL y la libera (revokeObjectURL) al terminar, para no dejar la
+   pestaña blob: colgada (ese link, al compartirse, le llega 404 al destinatario). compartirPDF
+   usa Web Share nivel 2 (navigator.share con archivo) y, sin soporte, cae a la descarga. */
+function descargarPDFArchivo(blob, filename){
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);   // libera la blob URL al terminar
+}
+async function compartirPDF(doc, filename, title){
+  const file = new File([doc.output('blob')], filename, { type:'application/pdf' });
+  // En computadora (sin pantalla táctil) la hoja de compartir no sirve para WhatsApp: descarga directa.
+  // En celular (pointer:coarse) se intenta navigator.share; si falla por algo que no sea cancelación
+  // del usuario (AbortError), se descarga como respaldo.
+  const esTactil = window.matchMedia && window.matchMedia('(pointer:coarse)').matches;
+  if (esTactil && navigator.canShare && navigator.canShare({ files:[file] })){
+    try {
+      await navigator.share({ files:[file], title });
+      toast('PDF compartido', 'ok');
+      return 'compartido';
+    } catch(e){
+      if (e && e.name === 'AbortError') throw e;   // el usuario canceló: ni error ni descarga
+      console.error('compartirPDF share', e);      // cualquier otro fallo → respaldo: descargar
+    }
+  }
+  descargarPDFArchivo(file, filename);
+  toast('PDF descargado, adjúntalo como Documento en WhatsApp', 'ok');
+  return 'descargado';
+}
+
 async function generarPDF(){
   const btn = $('#pdfBtn'); const btnLabel = btn.textContent;
   btn.disabled = true; btn.textContent = 'Generando…';
   try {
     const { doc, filename } = await construirReportePDF();
-    doc.save(filename);
+    descargarPDFArchivo(doc.output('blob'), filename);
   } catch(e){
     console.error('generarPDF', e);
     toast('No se pudo generar el PDF', 'bad');
@@ -2782,8 +2905,8 @@ async function compartirReportePDF(){
       await navigator.share({ files: [file], title: 'Reporte financiero · Cerrada Córdoba' });
       toast('Reporte compartido', 'ok');
     } else {
-      doc.save(filename);
-      toast('PDF descargado — adjúntalo en WhatsApp', 'ok');
+      descargarPDFArchivo(file, filename);
+      toast('PDF descargado, envíalo como Documento en WhatsApp', 'ok');
     }
   } catch(e){
     if (e && e.name === 'AbortError'){
@@ -2820,7 +2943,7 @@ function construirReciboPDF(mov){
 let reciboActual = null;
 function abrirReciboSheet(mov){
   reciboActual = mov;
-  prepararPDF().catch(() => {});   // se adelantan logo y fuentes mientras se lee la hoja; los botones los esperan
+  prepararPDF().catch(() => {});   // se adelantan jsPDF, logo y fuentes mientras se lee la hoja; los botones los esperan
   const cancelado = esCanceladoMov(mov);
   $('#reciboTitle').textContent = `Recibo ${mov.folioRecibo}${cancelado ? ' · CANCELADO' : ''}`;
   $('#reciboErr').textContent = '';
@@ -2847,7 +2970,7 @@ $('#reciboWaBtn').addEventListener('click', async () => {
   const btn = $('#reciboWaBtn'); const original = btn.textContent;
   btn.disabled = true; btn.textContent = 'Generando…';
   try {
-    await prepararPDF();
+    await prepararPDF();   // casi siempre ya listo (abrirReciboSheet)
     const { doc, filename } = construirReciboPDF(mov);
     const file = new File([doc.output('blob')], filename, { type:'application/pdf' });
     if (navigator.canShare && navigator.canShare({ files:[file] })){
@@ -2855,8 +2978,8 @@ $('#reciboWaBtn').addEventListener('click', async () => {
       toast('Recibo compartido', 'ok');
       await marcarReciboEnviado(mov.id, 'compartido');
     } else {
-      doc.save(filename);
-      toast('PDF descargado — adjúntalo en WhatsApp', 'ok');
+      descargarPDFArchivo(file, filename);
+      toast('PDF descargado, envíalo como Documento en WhatsApp', 'ok');
       await marcarReciboEnviado(mov.id, 'descargado');
     }
   } catch(e){
@@ -2877,7 +3000,7 @@ $('#reciboDlBtn').addEventListener('click', async () => {
   try {
     await prepararPDF();
     const { doc, filename } = construirReciboPDF(mov);
-    doc.save(filename);
+    descargarPDFArchivo(doc.output('blob'), filename);
     toast('Recibo descargado', 'ok');
     await marcarReciboEnviado(mov.id, 'descargado');
   } catch(e){
@@ -2896,27 +3019,51 @@ $('#casaRepBtn').addEventListener('click', () => {
 });
 $('#casaRepOverlay').addEventListener('click', e => { if (e.target.id==='casaRepOverlay') closeSheet('#casaRepOverlay'); });
 
-$('#casaRepGo').addEventListener('click', async () => {
+/* Arma el PDF del historial de la casa (lectura + diseño); devuelve {doc, filename} o null
+   (ya dejó el mensaje de error). Lo comparten dos botones: descargar y Compartir PDF. */
+async function casaRepConstruir(){
   const casa = buscaCasaRep.valor();   // solo un domicilio elegido de las sugerencias
-  if (!casa){ $('#casaRepErr').textContent = 'Escribe y elige el domicilio de las sugerencias'; return; }
+  if (!casa){ $('#casaRepErr').textContent = 'Escribe y elige el domicilio de las sugerencias'; return null; }
+  // Historial completo de la casa (no solo los 6 meses del cache). Sin orderBy
+  // encadenado al where para no requerir índice compuesto — se ordena aquí.
+  const snap = await db.collection('finanzas').where('casa','==',casa).get();
+  const movs = snap.docs.map(d => ({ id: d.id, ...d.data() }))
+    .filter(m => m.tipo === 'ingreso' && !esCanceladoMov(m))   // un pago cancelado no es un pago
+    .sort((a,b) => tsADate(b.ts) - tsADate(a.ts));
+  if (!movs.length){ $('#casaRepErr').textContent = `Sin pagos registrados para "${casa}"`; return null; }
+  await prepararPDF();
+  return construirReporteCasaPDF(casa, movs);
+}
+
+$('#casaRepGo').addEventListener('click', async () => {
   const btn = $('#casaRepGo'); btn.disabled = true; btn.textContent = 'Generando…';
+  $('#casaRepErr').textContent = '';
   try {
-    // Historial completo de la casa (no solo los 6 meses del cache). Sin orderBy
-    // encadenado al where para no requerir índice compuesto — se ordena aquí.
-    const snap = await db.collection('finanzas').where('casa','==',casa).get();
-    const movs = snap.docs.map(d => ({ id: d.id, ...d.data() }))
-      .filter(m => m.tipo === 'ingreso' && !esCanceladoMov(m))   // un pago cancelado no es un pago
-      .sort((a,b) => tsADate(b.ts) - tsADate(a.ts));
-    if (!movs.length){ $('#casaRepErr').textContent = `Sin pagos registrados para "${casa}"`; return; }
-    await prepararPDF();
-    const { doc, filename } = construirReporteCasaPDF(casa, movs);
-    doc.save(filename);
+    const r = await casaRepConstruir();
+    if (!r) return;
+    descargarPDFArchivo(r.doc.output('blob'), r.filename);
     toast('Reporte descargado', 'ok');
     closeSheet('#casaRepOverlay');
   } catch(e){
     console.error('reporteCasa', e);
     $('#casaRepErr').textContent = 'No se pudo generar el reporte';
   } finally { btn.disabled = false; btn.textContent = 'Generar PDF'; }
+});
+
+$('#casaRepShare').addEventListener('click', async () => {
+  const btn = $('#casaRepShare'); const original = btn.textContent;
+  btn.disabled = true; btn.textContent = 'Generando…';
+  $('#casaRepErr').textContent = '';
+  try {
+    const r = await casaRepConstruir();
+    if (!r) return;
+    await compartirPDF(r.doc, r.filename, 'Reporte por casa · Cerrada Córdoba');
+  } catch(e){
+    if (!(e && e.name === 'AbortError')){
+      console.error('compartirReporteCasa', e);
+      $('#casaRepErr').textContent = 'No se pudo generar el reporte';
+    }
+  } finally { btn.disabled = false; btn.textContent = original; }
 });
 
 /* ====================== REPORTE DE APERTURAS POR RESIDENTE (solo staff) ======================
@@ -2998,12 +3145,13 @@ $('#aperRepGo').addEventListener('click', async () => {
       const row = document.createElement('div');
       row.className = 'row';
       const ok = x.resultado === 'ok';
-      row.innerHTML = `<div class="rt"><div class="a">${esc(puertaName(x.puerta))}</div>`
+      row.innerHTML = `<div class="rt"><div class="a">${esc(puertaName(x.puerta))}${x.via === 'Siri' ? ' · 🎙️ Siri' : ''}</div>`
         + `<div class="b">${esc(fechaHmo(x.ts))} · ${esc(horaHmo(x.ts))}${ok ? '' : ' · ' + esc(x.motivo || 'error')}</div></div>`
         + `<span class="tag ${ok ? 'in' : 'out'}">${ok ? 'Abrió' : 'Fallido'}</span>`;
       list.appendChild(row);
     });
     $('#aperRepPdf').disabled = !r.registros.length;
+    $('#aperRepShare').disabled = !r.registros.length;
     $('#aperRepRes').classList.remove('hidden');
   } catch(e){ $('#aperRepErr').textContent = e.message || 'No se pudo consultar'; }
   finally { btn.disabled = false; btn.textContent = 'Consultar'; }
@@ -3015,12 +3163,28 @@ $('#aperRepPdf').addEventListener('click', async () => {
   try {
     await prepararPDF();
     const { doc, filename } = construirReporteAperturasPDF(aperRepUltimo);
-    doc.save(filename);
+    descargarPDFArchivo(doc.output('blob'), filename);
     toast('Reporte descargado', 'ok');
   } catch(e){
     console.error('reporteAperturas', e);
     $('#aperRepErr').textContent = 'No se pudo generar el PDF';
   } finally { btn.disabled = false; btn.textContent = 'Descargar PDF'; }
+});
+
+$('#aperRepShare').addEventListener('click', async () => {
+  if (!aperRepUltimo) return;
+  const btn = $('#aperRepShare'); const original = btn.textContent;
+  btn.disabled = true; btn.textContent = 'Generando…';
+  try {
+    await prepararPDF();
+    const { doc, filename } = construirReporteAperturasPDF(aperRepUltimo);
+    await compartirPDF(doc, filename, `Aperturas de ${aperRepUltimo.persona.nombre || 'residente'} · Cerrada Córdoba`);
+  } catch(e){
+    if (!(e && e.name === 'AbortError')){
+      console.error('compartirAperturas', e);
+      $('#aperRepErr').textContent = 'No se pudo generar el PDF';
+    }
+  } finally { btn.disabled = false; btn.textContent = original; }
 });
 
 /* PDF del reporte de aperturas (diseño en pdf-cordoba.js): aquí solo se pasan los datos del Worker
@@ -3064,7 +3228,11 @@ async function registerPush(){
   // si una cuenta choca con el límite de cancelaciones/correcciones de Finanzas.
   if (ME.rol!=='residente' && ME.rol!=='master') return;
   try {
-    if (!('serviceWorker' in navigator) || !firebase.messaging.isSupported()) return;
+    if (!('serviceWorker' in navigator)) return;
+    // SDK de mensajes bajo demanda (no va en index.html): ya con el panel pintado, no retrasa el arranque.
+    // OJO: con vapidKey vacío el SDK usa la clave VAPID por defecto de Firebase, así que se sigue registrando igual que antes.
+    await cargarScript(FIREBASE_SDK + 'firebase-messaging-compat.js');
+    if (!firebase.messaging.isSupported()) return;
     const perm = await Notification.requestPermission();
     if (perm !== 'granted') return;
     // Scope PROPIO para el worker de push. Solo puede haber un service worker por scope: antes
@@ -3092,6 +3260,199 @@ async function registerPush(){
     messaging.onMessage(p => toast(p.notification?.body || 'Movimiento en tu hogar'));
   } catch(e){ console.warn('Push no disponible', e); }
 }
+
+/* ====================== ABRIR CON SIRI (llaves personales de voz) ======================
+   El Worker hace todo (genera la llave, guarda solo su hash, revalida rol/suspensión, límites).
+   Aquí solo se pinta. La llave en claro llega UNA vez (al generarla), se muestra en la hoja y se
+   borra del DOM y de la memoria al cerrarla: nunca se guarda en localStorage ni se vuelve a pedir. */
+const esIPhone = () => /iPhone|iPad|iPod/.test(navigator.userAgent)
+  || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);   // iPad con iPadOS se anuncia como Mac
+const esResidenteVoz = () => !!ME && ME.rol === 'residente';
+const puedeVoz = () => esResidenteVoz() && ME.suspendido !== true && (ME.estado || 'activo') === 'activo';
+// Activar Siri: solo residente activo y en iPhone. Desactivar: cualquier residente (también
+// suspendido) desde cualquier equipo, para poder cortar el atajo si pierde el iPhone.
+const puedeGenerarVoz = () => puedeVoz() && esIPhone();
+let vozAtajoUrl = '';
+let vozActiva = null;   // llave activa del residente (sin la llave: id, dispositivo, fechas) o null
+// Siri ya no va en el panel principal: vive en «Mi cuenta» (botón ⚙️ del encabezado), solo residentes.
+function setupVoz(){
+  $('#cuentaBtn').classList.toggle('hidden', !esResidenteVoz());
+}
+function armarConfirmacion(btn, texto, fn){
+  if (btn.dataset.armado !== '1'){
+    btn.dataset.armado = '1'; btn.textContent = '¿Seguro? Toca de nuevo';
+    setTimeout(() => { if (btn.isConnected && btn.dataset.armado === '1'){ btn.dataset.armado = ''; btn.textContent = texto; } }, 4000);
+    return;
+  }
+  btn.dataset.armado = '';
+  fn();
+}
+const fechaCorta = iso => iso ? new Date(iso).toLocaleDateString('es-MX', { day:'2-digit', month:'short', year:'2-digit' }) : '';
+/* Pinta la hoja «Mi cuenta» según quién es y si ya tiene Siri activo. Borra la llave mostrada. */
+function limpiarLlaveMostrada(){
+  $('#vozLlave').textContent = '';
+  $('#vozCopiado').textContent = '';
+  $('#vozResultado').classList.add('hidden');
+  const generar = puedeGenerarVoz();
+  $('#vozActivarBtn').classList.toggle('hidden', !generar);
+  $('#vozActivarBtn').disabled = false; $('#vozActivarBtn').dataset.armado = '';
+  $('#vozActivarBtn').textContent = vozActiva ? '🎙️ Activar Siri de nuevo' : '🎙️ Activar Siri';
+  $('#vozNoGenerar').classList.toggle('hidden', generar);
+  $('#vozNoGenerar').textContent = generar ? '' : !puedeVoz()
+    ? 'Tu acceso está suspendido: no puedes activar Siri, pero sí desactivarlo.'
+    : 'Para activar Siri entra desde tu iPhone. Desde aquí puedes desactivarlo si perdiste o cambiaste de teléfono.';
+  $('#vozDesactivarBtn').classList.toggle('hidden', !vozActiva);
+  $('#vozDesactivarBtn').disabled = false; $('#vozDesactivarBtn').dataset.armado = ''; $('#vozDesactivarBtn').textContent = 'Desactivar Siri';
+  $('#vozEstado').textContent = vozActiva
+    ? `Siri está activo (${vozActiva.dispositivo || 'iPhone'}, desde ${fechaCorta(vozActiva.creadoEn)}${vozActiva.ultimoUso ? ' · último uso ' + fmtTime(vozActiva.ultimoUso) : ''}).`
+    : 'Siri no está activo.';
+}
+async function cargarEstadoVoz(){
+  try { vozActiva = ((await authedFetch('/voz/llaves/mias', {})).llaves || [])[0] || null; }
+  catch(e){ vozActiva = null; $('#vozErr').textContent = e.message || 'No se pudo consultar Siri'; }
+}
+async function abrirVozSheet(){
+  if (!esResidenteVoz()) return;
+  vozActiva = null; $('#vozErr').textContent = '';
+  limpiarLlaveMostrada(); $('#vozEstado').textContent = 'Cargando…';
+  openSheet('#vozOverlay');
+  try { vozAtajoUrl = (await authedFetch('/config/voz', {})).atajoUrl || ''; } catch(e){ vozAtajoUrl = ''; }
+  pintarBotonAtajo();
+  await cargarEstadoVoz();
+  limpiarLlaveMostrada();
+}
+function pintarBotonAtajo(){
+  const a = $('#vozAtajoBtn');
+  if (vozAtajoUrl){ a.href = vozAtajoUrl; a.classList.remove('hidden'); }
+  else { a.removeAttribute('href'); a.classList.add('hidden'); }
+  $('#vozAtajoNota').textContent = vozAtajoUrl
+    ? 'Al agregar el atajo, el iPhone te pedirá la llave: pégala. Luego di «Oye Siri, abre la puerta de residentes».'
+    : 'La administración todavía no publica el atajo. Desactiva Siri y vuelve a activarlo cuando esté listo.';
+}
+async function revocarLlaveVoz(id, btn, despues){
+  btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>';
+  try {
+    await authedFetch('/voz/llaves/revocar', { id });
+    toast('Siri desactivado: ese atajo ya no abre', 'ok');
+    await despues();
+  } catch(e){
+    toast(e.message || 'No se pudo desactivar', 'bad');
+    btn.disabled = false; btn.textContent = 'Desactivar Siri';
+  }
+}
+$('#cuentaBtn').addEventListener('click', abrirVozSheet);
+$('#vozCerrarBtn').addEventListener('click', () => { limpiarLlaveMostrada(); closeSheet('#vozOverlay'); });
+$('#vozOverlay').addEventListener('click', e => { if (e.target.id === 'vozOverlay'){ limpiarLlaveMostrada(); closeSheet('#vozOverlay'); } });
+/* «Activar Siri»: el Worker genera la llave (y deja inválida la anterior), se muestra UNA vez, se
+   copia al portapapeles y se abre el atajo de iCloud. iOS solo deja copiar y abrir ventanas DENTRO
+   del toque: por eso el portapapeles recibe una promesa (ClipboardItem) y la ventana se abre antes
+   de pedir la llave; si algo de eso no se puede, quedan los botones «Copiar llave» e «Instalar atajo». */
+$('#vozActivarBtn').addEventListener('click', () => {
+  const btn = $('#vozActivarBtn');
+  if (!puedeGenerarVoz() || btn.disabled) return;
+  if (vozActiva && btn.dataset.armado !== '1'){   // ya tiene Siri: confirmar que la llave actual dejará de servir
+    btn.dataset.armado = '1'; btn.textContent = 'Tu atajo actual dejará de abrir. Toca de nuevo';
+    setTimeout(() => { if (btn.isConnected && btn.dataset.armado === '1'){ btn.dataset.armado = ''; btn.textContent = '🎙️ Activar Siri de nuevo'; } }, 4000);
+    return;
+  }
+  btn.dataset.armado = ''; $('#vozErr').textContent = '';
+  let darLlave, quitarLlave;
+  const llaveP = new Promise((ok, no) => { darLlave = ok; quitarLlave = no; });
+  let copiaP = Promise.reject(new Error('sin portapapeles'));
+  try {
+    if (window.ClipboardItem && navigator.clipboard?.write)
+      copiaP = navigator.clipboard.write([new ClipboardItem({ 'text/plain': llaveP.then(t => new Blob([t], { type: 'text/plain' })) })]);
+  } catch(_){}
+  copiaP.catch(() => {});
+  const ventana = vozAtajoUrl ? window.open('', '_blank') : null;
+  btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>';
+  (async () => {
+    try {
+      const r = await authedFetch('/voz/llaves/crear', {});
+      darLlave(r.llave);
+      $('#vozLlave').textContent = r.llave;   // única vez que existe en claro fuera del atajo
+      $('#vozResultado').classList.remove('hidden');
+      btn.classList.add('hidden');
+      pintarBotonAtajo();
+      let copiada = await copiaP.then(() => true, () => false);
+      if (!copiada) copiada = await navigator.clipboard?.writeText(r.llave).then(() => true, () => false) ?? false;
+      $('#vozCopiado').textContent = copiada ? 'Ya está copiada: solo pégala en el atajo.' : 'Cópiala con el botón y pégala en el atajo.';
+      if (ventana){ try { ventana.location.href = vozAtajoUrl; } catch(_){ ventana.close(); } }
+      vozActiva = { dispositivo: 'iPhone', creadoEn: new Date().toISOString() };
+      $('#vozEstado').textContent = 'Siri está activo. Tu llave anterior (si tenías) ya no abre.';
+      $('#vozDesactivarBtn').classList.remove('hidden');
+    } catch(e){
+      quitarLlave(e); if (ventana) ventana.close();
+      $('#vozErr').textContent = e.message || 'No se pudo activar Siri';
+      btn.disabled = false; btn.textContent = vozActiva ? '🎙️ Activar Siri de nuevo' : '🎙️ Activar Siri';
+    }
+  })();
+});
+/* «Desactivar Siri»: revoca TODAS las llaves del residente (también si está suspendido). */
+$('#vozDesactivarBtn').addEventListener('click', () => {
+  const btn = $('#vozDesactivarBtn');
+  armarConfirmacion(btn, 'Desactivar Siri', async () => {
+    btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>'; $('#vozErr').textContent = '';
+    try {
+      await authedFetch('/voz/desactivar', {});
+      toast('Siri desactivado: tu atajo ya no abre', 'ok');
+      vozActiva = null; limpiarLlaveMostrada();
+    } catch(e){
+      $('#vozErr').textContent = e.message || 'No se pudo desactivar Siri';
+      btn.disabled = false; btn.textContent = 'Desactivar Siri';
+    }
+  });
+});
+$('#vozCopiarBtn').addEventListener('click', async () => {
+  const llave = $('#vozLlave').textContent;
+  if (!llave) return;
+  try { await navigator.clipboard.writeText(llave); toast('Llave copiada', 'ok'); }
+  catch(e){
+    // Plan B: deja la llave seleccionada para "Copiar" del menú del iPhone.
+    const sel = window.getSelection(), rango = document.createRange();
+    rango.selectNodeContents($('#vozLlave')); sel.removeAllRanges(); sel.addRange(rango);
+    toast('Mantén presionado y elige Copiar', 'ok');
+  }
+});
+
+/* Gestión (staff): todas las llaves activas por casa; revocar cualquiera. Master: link del atajo. */
+async function cargarVozAdmin(){
+  if (!enModoStaff()) return;
+  const lista = $('#vozAdminList');
+  if (ME.rol === 'master'){
+    authedFetch('/config/voz', {}).then(r => { $('#vozAtajoUrl').value = r.atajoUrl || ''; }).catch(() => {});
+  }
+  try {
+    const r = await authedFetch('/voz/llaves/listar', {});
+    if (!r.casas || !r.casas.length){ lista.innerHTML = '<div class="empty">Nadie tiene Siri activo</div>'; return; }
+    lista.innerHTML = '';
+    r.casas.forEach(c => {
+      const t = document.createElement('div'); t.className = 'vnote'; t.style.margin = '10px 4px 4px';
+      t.innerHTML = `<b>${esc(c.casa)}</b>${c.casaPrueba ? ' <span class="tag prueba" style="font-size:11px;padding:2px 7px;border-radius:8px;background:#7c3aed;color:#fff;font-weight:700">PRUEBA</span>' : ''}`; lista.appendChild(t);
+      c.llaves.forEach(k => {
+        const row = document.createElement('div'); row.className = 'row';
+        row.innerHTML = `<div class="ri">🎙️</div><div class="rt"><div class="a">${esc(k.nombre || '—')}</div>`
+          + `<div class="b">${esc(k.dispositivo)} · creada ${esc(fechaCorta(k.creadoEn))}${k.ultimoUso ? ' · último uso ' + esc(fmtTime(k.ultimoUso)) : ' · sin usar'}</div>`
+          + `${k.cuentaInactiva ? '<div class="mov-liga bad">Cuenta dada de baja o borrada: la llave ya no abre</div>' : ''}</div>`;
+        const b = document.createElement('button'); b.className = 'row-act danger'; b.textContent = 'Desactivar Siri';
+        b.addEventListener('click', () => armarConfirmacion(b, 'Desactivar Siri', () => revocarLlaveVoz(k.id, b, cargarVozAdmin)));
+        row.appendChild(b); lista.appendChild(row);
+      });
+    });
+  } catch(e){
+    lista.innerHTML = `<div class="empty">No se pudieron cargar las llaves (${esc(e.message || 'error')})</div>`;
+  }
+}
+$('#vozAtajoGuardar').addEventListener('click', async () => {
+  const btn = $('#vozAtajoGuardar'); $('#vozAtajoErr').textContent = '';
+  btn.disabled = true;
+  try {
+    const r = await authedFetch('/config/voz-actualizar', { atajoUrl: $('#vozAtajoUrl').value.trim() });
+    $('#vozAtajoUrl').value = r.atajoUrl || '';
+    toast(r.atajoUrl ? 'Link del atajo guardado' : 'Link del atajo quitado', 'ok');
+  } catch(e){ $('#vozAtajoErr').textContent = e.message || 'No se pudo guardar'; }
+  finally { btn.disabled = false; }
+});
 
 /* ====================== VOTACIONES (FASE V3) ======================
    El front SOLO consume los 7 endpoints + un listener de Firestore sobre el doc
@@ -3399,7 +3760,7 @@ $('#votCerrarOverlay')?.addEventListener('click', e => { if (e.target.id==='votC
    — carrera que se pierde casi siempre, dejando el campo vacío. Este literal nunca fallará.
    Si el service worker activo responde con una versión DISTINTA (ver mostrarVersionSW más
    abajo), la reemplaza — eso solo pasa si ESTE dispositivo aún no terminó de actualizar. */
-const APP_VERSION = 'v7';
+const APP_VERSION = 'v8';
 /* Se pinta en todos los .app-version: al final de Puertas (todos) y en Gestión (staff). */
 function pintarVersion(v){
   document.querySelectorAll('.app-version').forEach(el => el.textContent = 'Versión ' + v);
