@@ -35,6 +35,13 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // ---- personas (padrón) ----
+    // NADIE la lee ni escribe desde el cliente: altas, cambios, suspensiones y la marca
+    // casaPrueba (solo master) pasan por el Worker. Explícito aunque la regla por defecto ya lo niega.
+    match /personas/{id} {
+      allow read, write: if false;
+    }
+
     // ---- aperturas (bitácora) ----
     match /aperturas/{id} {
       // staff ve todo; residente/esclavo su hogar; y TODA la casa (jefe y familiares) ve las
@@ -91,6 +98,15 @@ service cloud.firestore {
     // No cuelga de ninguna invitación (un PIN incorrecto no pertenece a ninguna) — colección
     // aparte, únicamente Worker (service account, ignora estas reglas).
     match /controlPin/{readerId} {
+      allow read, write: if false;
+    }
+    // ---- Abrir con Siri: llaves de voz (solo su hash) y candado por IP ----
+    // NADIE las lee ni escribe desde el cliente: crear, listar, revocar y abrir pasan por el
+    // Worker (service account). Explícito aunque la regla por defecto ya lo niega.
+    match /tokensVoz/{id} {
+      allow read, write: if false;
+    }
+    match /vozCandado/{id} {
       allow read, write: if false;
     }
     // ---- finanzas ----
