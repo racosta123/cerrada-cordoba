@@ -3896,8 +3896,8 @@ let JWKS_CACHE = { keys:null, exp:0 };
 /* ===========================================================
    VOTACIONES (FASE V2) — endpoints del Worker.
    Garantías (ver el bloque votaciones/control de firestore.rules y el diseño aprobado):
-   - MASTER NO GESTIONA: crear/cerrar solo admin y jefe-admin (403 al master). No basta
-     esStaff() porque incluye al master; se excluye explícitamente con puedeGestionarVot().
+   - GESTIONAR (crear/cerrar): master activo, admin y jefe-admin activo. No basta esStaff()
+     (no revisa el estado del master); se valida con puedeGestionarVot(). El master NO vota.
    - Solo el JEFE (con casa) vota; casaId se DERIVA del perfil verificado en Firestore.
    - Un voto por casa: el id del doc participacion/{casaKey} es el candado (transacción).
    - Anonimato: la liga casa->opción vive solo en _privado/voto__{casaKey} (read:false) y se
@@ -3910,9 +3910,10 @@ const HORA_MS = 3600 * 1000;
 const UMBRAL_MIN = 5;   // mínimo de participantes para mostrar el marcador
 const BLOQUE = 5;       // los nombres se liberan solo en bloques completos de 5
 
-// Gestionar (crear/cerrar) = admin puro o jefe-admin ACTIVO. NUNCA master. staff() no basta.
+// Gestionar (crear/cerrar) = master ACTIVO, admin puro o jefe-admin ACTIVO. staff() no basta.
 function puedeGestionarVot(p) {
-  if (!p || p.rol === 'master') return false;
+  if (!p) return false;
+  if (p.rol === 'master') return (p.estado || 'activo') === 'activo';
   if (p.rol === 'admin') return true;
   return p.esAdmin === true && (p.estado || 'activo') === 'activo';
 }
@@ -4024,7 +4025,7 @@ async function reconciliarFreeze(env, at, vot) {
   return vot;
 }
 
-/* ---- POST /votaciones/crear — admin o jefe-admin (403 al master) ---- */
+/* ---- POST /votaciones/crear — master, admin o jefe-admin ---- */
 async function crearVotacion(req, env) {
   const user = await requireAuth(req, env);
   const perfil = await getPerfil(env, user.uid);
@@ -4081,7 +4082,7 @@ async function crearVotacion(req, env) {
   return json({ ok: true, votacionId });
 }
 
-/* ---- POST /votaciones/cerrar — admin o jefe-admin (403 al master) ---- */
+/* ---- POST /votaciones/cerrar — master, admin o jefe-admin ---- */
 async function cerrarVotacion(req, env) {
   const user = await requireAuth(req, env);
   const perfil = await getPerfil(env, user.uid);
@@ -4278,7 +4279,7 @@ async function estadoVotacion(req, env) {
 }
 
 /* ---- POST /votaciones/participacion — lista nominal, con los DOS candados en el Worker ----
-   Lectura permitida a staff (master incluido: master LEE todo, no gestiona). Jefe/familiar => 403.
+   Lectura permitida a staff (master incluido: master LEE todo y gestiona, no vota). Jefe/familiar => 403.
    Candado 1: bloque de 5 estricto (nunca un bloque incompleto). Candado 2: 1 consulta/hora por
    cuenta, con hora de servidor. Ambos aquí; manipular el front no los burla (recibe 403). */
 async function participacionVotacion(req, env) {
